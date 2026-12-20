@@ -14,6 +14,7 @@ import {
   FileCode2,
   FolderGit2,
   GitBranch,
+  Link2,
   RefreshCw,
   Search,
   X,
@@ -23,8 +24,10 @@ import { ExpandablePill, SpringButton, SurfaceCard } from '@/components';
 import {
   commitFilesAtomic,
   getLatestWorkflowRun,
+  getRepoMetadata,
   getRepoTree,
   listUserRepos,
+  parseGitHubRepoUrl,
   parseRepoFullName,
   readFile,
   type CiWorkflowRun,
@@ -89,6 +92,9 @@ export default function WorkspaceScreen() {
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [loadingRepos, setLoadingRepos] = useState(false);
+  const [repoUrlDraft, setRepoUrlDraft] = useState('');
+  const [connectingUrl, setConnectingUrl] = useState(false);
+  const [showUrlForm, setShowUrlForm] = useState(false);
 
   const [treeEntries, setTreeEntries] = useState<GitHubTreeEntry[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -106,7 +112,7 @@ export default function WorkspaceScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
-  const loadRepoData = useCallback(async (proj: ProjectRecord) => {
+  const loadRepoData = useCallback(async (proj: ProjectRecord, patPresent: boolean) => {
     const parsed = proj.repoFullName ? parseRepoFullName(proj.repoFullName) : null;
     if (!parsed) {
       setTreeEntries([]);
@@ -115,14 +121,18 @@ export default function WorkspaceScreen() {
     }
 
     setLoadingTree(true);
-    setCheckingCi(true);
+    setCheckingCi(patPresent);
     setErrorMsg(null);
     try {
       const [tree, latestRun] = await Promise.all([
-        getRepoTree(parsed.owner, parsed.repo, proj.defaultBranch),
-        getLatestWorkflowRun(parsed.owner, parsed.repo, proj.defaultBranch).catch(
-          () => null,
-        ),
+        getRepoTree(parsed.owner, parsed.repo, proj.defaultBranch || 'main'),
+        patPresent
+          ? getLatestWorkflowRun(
+              parsed.owner,
+              parsed.repo,
+              proj.defaultBranch || 'main',
+            ).catch(() => null)
+          : Promise.resolve(null),
       ]);
       setTreeEntries(tree.entries.filter((entry) => entry.type === 'blob'));
       setCiRun(latestRun);
@@ -130,6 +140,7 @@ export default function WorkspaceScreen() {
       const msg =
         error instanceof Error ? error.message : 'Failed to load repository.';
       setErrorMsg(msg);
+      setTreeEntries([]);
     } finally {
       setLoadingTree(false);
       setCheckingCi(false);
@@ -142,11 +153,12 @@ export default function WorkspaceScreen() {
         getSecret('github_pat').catch(() => null),
         projectsRepo.getOrCreateDefaultProject(),
       ]);
-      setHasPat(Boolean(pat));
+      const patPresent = Boolean(pat);
+      setHasPat(patPresent);
       setProject(proj);
 
-      if (pat && proj.repoFullName) {
-        await loadRepoData(proj);
+      if (proj.repoFullName) {
+        await loadRepoData(proj, patPresent);
       } else {
         setTreeEntries([]);
         setCiRun(null);
@@ -185,6 +197,7 @@ export default function WorkspaceScreen() {
   const handleConnectRepo = async (repo: GitHubRepoSummary) => {
     if (!project) return;
     setErrorMsg(null);
+    setStatusNote(null);
     setPickerOpen(false);
     setSelectedFile(null);
     void haptics.success();
@@ -195,12 +208,56 @@ export default function WorkspaceScreen() {
       });
       if (updated) {
         setProject(updated);
-        await loadRepoData(updated);
+        setShowUrlForm(false);
+        await loadRepoData(updated, hasPat);
       }
     } catch (error) {
       const msg =
         error instanceof Error ? error.message : 'Failed to link repository.';
       setErrorMsg(msg);
+    }
+  };
+
+  const handleConnectByUrl = async () => {
+    const parsed = parseGitHubRepoUrl(repoUrlDraft);
+    if (!parsed) {
+      setErrorMsg('Enter a valid GitHub URL (e.g. https://github.com/owner/repo) or owner/repo.');
+      void haptics.warning();
+      return;
+    }
+    setConnectingUrl(true);
+    setErrorMsg(null);
+    setStatusNote(null);
+    setSelectedFile(null);
+    try {
+      const targetProject =
+        project ?? (await projectsRepo.getOrCreateDefaultProject());
+      const meta = await getRepoMetadata(parsed.owner, parsed.repo).catch(() => null);
+      const fullName = meta?.fullName ?? parsed.fullName;
+      const defaultBranch = meta?.defaultBranch ?? 'main';
+
+      const updated = await projectsRepo.updateProject(targetProject.id, {
+        repoFullName: fullName,
+        defaultBranch,
+      });
+      const nextProject: ProjectRecord = updated ?? {
+        ...targetProject,
+        repoFullName: fullName,
+        defaultBranch,
+      };
+      setProject(nextProject);
+      setRepoUrlDraft('');
+      setShowUrlForm(false);
+      setStatusNote(`Connected ${fullName} · ${defaultBranch}`);
+      void haptics.success();
+      await loadRepoData(nextProject, hasPat);
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : 'Failed to connect repository URL.';
+      setErrorMsg(msg);
+      void haptics.warning();
+    } finally {
+      setConnectingUrl(false);
     }
   };
 
@@ -296,8 +353,10 @@ export default function WorkspaceScreen() {
 
   const ciIndicator = checkingCi
     ? { state: 'building' as LivingIndicatorState, label: 'Checking' }
-    : hasPat && project?.repoFullName
-      ? mapCiIndicator(ciRun)
+    : project?.repoFullName
+      ? hasPat
+        ? mapCiIndicator(ciRun)
+        : { state: 'idle' as LivingIndicatorState, label: 'Public' }
       : { state: 'idle' as LivingIndicatorState, label: 'Local' };
 
   const statusColor =
@@ -305,7 +364,7 @@ export default function WorkspaceScreen() {
       ? colors.statusError
       : ciIndicator.state === 'building'
         ? colors.textPrimary
-        : hasPat && project?.repoFullName
+        : project?.repoFullName
           ? colors.statusSuccess
           : colors.textSecondary;
 
@@ -355,6 +414,63 @@ export default function WorkspaceScreen() {
             <View style={styles.statusBanner}>
               <Text style={styles.statusBannerText}>{statusNote}</Text>
             </View>
+          ) : null}
+
+          {/* Direct GitHub Repo URL Connection (top of empty state or when changing repo) */}
+          {!project?.repoFullName || showUrlForm ? (
+            <SurfaceCard padding={spacing.md}>
+              <View style={styles.urlCard}>
+                <View style={styles.urlHeaderRow}>
+                  <View style={styles.urlTitleWrap}>
+                    <Link2 size={15} strokeWidth={1.75} color={colors.textSecondary} />
+                    <Text style={typography.heading}>
+                      {project?.repoFullName ? 'Switch Repository' : 'Connect Repository'}
+                    </Text>
+                  </View>
+                  {project?.repoFullName ? (
+                    <Pressable
+                      onPress={() => setShowUrlForm(false)}
+                      hitSlop={8}
+                      accessibilityLabel="Close repo URL input"
+                    >
+                      <X size={15} strokeWidth={1.75} color={colors.textSecondary} />
+                    </Pressable>
+                  ) : null}
+                </View>
+                <Text style={typography.bodySecondary}>
+                  Paste a GitHub repo URL to browse files immediately — no token required for public repos.
+                </Text>
+                <View style={styles.urlInputRow}>
+                  <TextInput
+                    value={repoUrlDraft}
+                    onChangeText={setRepoUrlDraft}
+                    onSubmitEditing={() => {
+                      if (repoUrlDraft.trim() && !connectingUrl) {
+                        void handleConnectByUrl();
+                      }
+                    }}
+                    placeholder="https://github.com/owner/repo"
+                    placeholderTextColor={colors.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    keyboardType="url"
+                    returnKeyType="go"
+                    style={styles.urlInput}
+                  />
+                  <SpringButton
+                    label="Connect"
+                    variant="primary"
+                    size="sm"
+                    pill
+                    loading={connectingUrl}
+                    disabled={!repoUrlDraft.trim() || connectingUrl}
+                    onPress={() => {
+                      void handleConnectByUrl();
+                    }}
+                  />
+                </View>
+              </View>
+            </SurfaceCard>
           ) : null}
 
           {/* Changed Files Card (Minimal Hairline Strips) */}
@@ -472,30 +588,9 @@ export default function WorkspaceScreen() {
             />
           </View>
 
-          {/* Preserved v0.2.0 GitHub Repo Controls */}
-          {!hasPat ? (
-            <SurfaceCard padding={spacing.lg}>
-              <View style={styles.connectCard}>
-                <FolderGit2 size={20} strokeWidth={1.6} color={colors.textSecondary} />
-                <View style={styles.connectCopy}>
-                  <Text style={typography.heading}>Connect GitHub</Text>
-                  <Text style={typography.bodySecondary}>
-                    Add a GitHub token in Control to browse repos and push patches.
-                  </Text>
-                </View>
-                <SpringButton
-                  label="Open Control"
-                  variant="secondary"
-                  size="sm"
-                  pill
-                  iconPosition="right"
-                  icon={<ArrowUpRight size={13} strokeWidth={1.8} color={colors.textPrimary} />}
-                  onPress={() => router.navigate('/control')}
-                />
-              </View>
-            </SurfaceCard>
-          ) : (
-            <View style={styles.repoSection}>
+          {/* Repository Controls, File Tree & Viewer */}
+          <View style={styles.repoSection}>
+            {hasPat ? (
               <ExpandablePill
                 label={project?.repoFullName ?? 'Select repository'}
                 status={ciIndicator.state}
@@ -544,20 +639,22 @@ export default function WorkspaceScreen() {
                   ))}
                 </View>
               </ExpandablePill>
+            ) : null}
 
-              {project?.repoFullName ? (
-                <View style={styles.actionBar}>
-                  <SpringButton
-                    label="Refresh tree"
-                    variant="secondary"
-                    size="sm"
-                    pill
-                    loading={loadingTree}
-                    icon={<RefreshCw size={13} strokeWidth={1.75} color={colors.textPrimary} />}
-                    onPress={() => {
-                      void loadRepoData(project);
-                    }}
-                  />
+            {project?.repoFullName ? (
+              <View style={styles.actionBar}>
+                <SpringButton
+                  label="Refresh tree"
+                  variant="secondary"
+                  size="sm"
+                  pill
+                  loading={loadingTree}
+                  icon={<RefreshCw size={13} strokeWidth={1.75} color={colors.textPrimary} />}
+                  onPress={() => {
+                    void loadRepoData(project, hasPat);
+                  }}
+                />
+                {hasPat ? (
                   <SpringButton
                     label="Check CI"
                     variant="ghost"
@@ -568,129 +665,164 @@ export default function WorkspaceScreen() {
                       void handleRefreshCi();
                     }}
                   />
-                </View>
-              ) : null}
+                ) : null}
+                <SpringButton
+                  label="Change repo"
+                  variant="ghost"
+                  size="sm"
+                  pill
+                  onPress={() => {
+                    void haptics.selection();
+                    setShowUrlForm((prev) => !prev);
+                  }}
+                />
+              </View>
+            ) : null}
 
-              {project?.repoFullName ? (
-                <SurfaceCard
-                  collapsible
-                  defaultExpanded={false}
-                  padding={spacing.md}
-                  toggleAccessibilityLabel="Toggle repository file tree"
-                  header={
-                    <View style={styles.cardHeaderInline}>
-                      <Text style={typography.heading}>File Tree</Text>
-                      <Text style={styles.countMeta}>{`${filteredFiles.length} files`}</Text>
-                    </View>
-                  }
-                >
-                  <View style={styles.searchWrap}>
-                    <Search size={14} strokeWidth={1.75} color={colors.textMuted} />
-                    <TextInput
-                      value={searchQuery}
-                      onChangeText={setSearchQuery}
-                      placeholder="Filter files..."
-                      placeholderTextColor={colors.textMuted}
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      style={styles.searchInput}
-                    />
-                    {searchQuery ? (
-                      <Pressable
-                        onPress={() => setSearchQuery('')}
-                        accessibilityLabel="Clear filter"
-                        hitSlop={8}
-                      >
-                        <X size={14} strokeWidth={1.75} color={colors.textMuted} />
-                      </Pressable>
-                    ) : null}
+            {project?.repoFullName ? (
+              <SurfaceCard
+                collapsible
+                defaultExpanded={!hasPat || treeEntries.length > 0}
+                padding={spacing.md}
+                toggleAccessibilityLabel="Toggle repository file tree"
+                header={
+                  <View style={styles.cardHeaderInline}>
+                    <Text style={typography.heading}>File Tree</Text>
+                    <Text style={styles.countMeta}>
+                      {loadingTree ? 'Loading...' : `${filteredFiles.length} files`}
+                    </Text>
                   </View>
-
-                  {visibleFiles.length === 0 ? (
-                    <Text style={styles.emptyListHint}>
-                      {loadingTree ? 'Loading tree...' : 'No matching files.'}
-                    </Text>
-                  ) : (
-                    <View>
-                      {visibleFiles.map((entry, idx) => {
-                        const isReading = loadingFilePath === entry.path;
-                        const isOpen = selectedFile?.path === entry.path;
-                        return (
-                          <Pressable
-                            key={entry.path}
-                            onPress={() => {
-                              void handleReadFile(entry);
-                            }}
-                            style={({ pressed }) => [
-                              styles.fileRow,
-                              idx < visibleFiles.length - 1 && styles.rowBorder,
-                              isOpen && styles.fileRowActive,
-                              pressed && styles.pressed,
-                            ]}
-                          >
-                            <FileCode2
-                              size={14}
-                              strokeWidth={1.75}
-                              color={isOpen ? colors.textPrimary : colors.textSecondary}
-                            />
-                            <Text
-                              style={[
-                                styles.filePath,
-                                isOpen && { color: colors.textPrimary },
-                              ]}
-                              numberOfLines={1}
-                            >
-                              {entry.path}
-                            </Text>
-                            {isReading ? <LivingIndicator state="thinking" /> : null}
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  )}
-
-                  {filteredFiles.length > MAX_VISIBLE_FILES ? (
-                    <Text style={styles.overflowHint}>
-                      {`Showing first ${MAX_VISIBLE_FILES} of ${filteredFiles.length} files. Use filter to narrow.`}
-                    </Text>
+                }
+              >
+                <View style={styles.searchWrap}>
+                  <Search size={14} strokeWidth={1.75} color={colors.textMuted} />
+                  <TextInput
+                    value={searchQuery}
+                    onChangeText={setSearchQuery}
+                    placeholder="Filter files..."
+                    placeholderTextColor={colors.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={styles.searchInput}
+                  />
+                  {searchQuery ? (
+                    <Pressable
+                      onPress={() => setSearchQuery('')}
+                      accessibilityLabel="Clear filter"
+                      hitSlop={8}
+                    >
+                      <X size={14} strokeWidth={1.75} color={colors.textMuted} />
+                    </Pressable>
                   ) : null}
-                </SurfaceCard>
-              ) : null}
+                </View>
 
-              {selectedFile ? (
-                <SurfaceCard
-                  elevated
-                  collapsible
-                  defaultExpanded
-                  toggleAccessibilityLabel="Toggle file preview"
-                  header={
-                    <View style={styles.cardHeaderInline}>
-                      <Text style={styles.viewerPath} numberOfLines={1}>
-                        {selectedFile.path}
-                      </Text>
-                      <Pressable
-                        onPress={() => setSelectedFile(null)}
-                        accessibilityLabel="Close file viewer"
-                        hitSlop={8}
-                      >
-                        <X size={15} strokeWidth={1.75} color={colors.textSecondary} />
-                      </Pressable>
-                    </View>
-                  }
-                >
-                  <ScrollView
-                    horizontal
-                    showsHorizontalScrollIndicator={false}
-                    style={styles.codeBox}
-                  >
-                    <Text selectable style={styles.codeText}>
-                      {selectedFile.content || '(empty file)'}
+                {visibleFiles.length === 0 ? (
+                  <Text style={styles.emptyListHint}>
+                    {loadingTree ? 'Loading tree...' : 'No matching files.'}
+                  </Text>
+                ) : (
+                  <View>
+                    {visibleFiles.map((entry, idx) => {
+                      const isReading = loadingFilePath === entry.path;
+                      const isOpen = selectedFile?.path === entry.path;
+                      return (
+                        <Pressable
+                          key={entry.path}
+                          onPress={() => {
+                            void handleReadFile(entry);
+                          }}
+                          style={({ pressed }) => [
+                            styles.fileRow,
+                            idx < visibleFiles.length - 1 && styles.rowBorder,
+                            isOpen && styles.fileRowActive,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <FileCode2
+                            size={14}
+                            strokeWidth={1.75}
+                            color={isOpen ? colors.textPrimary : colors.textSecondary}
+                          />
+                          <Text
+                            style={[
+                              styles.filePath,
+                              isOpen && { color: colors.textPrimary },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {entry.path}
+                          </Text>
+                          {isReading ? <LivingIndicator state="thinking" /> : null}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+
+                {filteredFiles.length > MAX_VISIBLE_FILES ? (
+                  <Text style={styles.overflowHint}>
+                    {`Showing first ${MAX_VISIBLE_FILES} of ${filteredFiles.length} files. Use filter to narrow.`}
+                  </Text>
+                ) : null}
+              </SurfaceCard>
+            ) : null}
+
+            {selectedFile ? (
+              <SurfaceCard
+                elevated
+                collapsible
+                defaultExpanded
+                toggleAccessibilityLabel="Toggle file preview"
+                header={
+                  <View style={styles.cardHeaderInline}>
+                    <Text style={styles.viewerPath} numberOfLines={1}>
+                      {selectedFile.path}
                     </Text>
-                  </ScrollView>
-                </SurfaceCard>
-              ) : null}
-            </View>
-          )}
+                    <Pressable
+                      onPress={() => setSelectedFile(null)}
+                      accessibilityLabel="Close file viewer"
+                      hitSlop={8}
+                    >
+                      <X size={15} strokeWidth={1.75} color={colors.textSecondary} />
+                    </Pressable>
+                  </View>
+                }
+              >
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  style={styles.codeBox}
+                >
+                  <Text selectable style={styles.codeText}>
+                    {selectedFile.content || '(empty file)'}
+                  </Text>
+                </ScrollView>
+              </SurfaceCard>
+            ) : null}
+
+            {!hasPat ? (
+              <SurfaceCard padding={spacing.md}>
+                <View style={styles.connectCard}>
+                  <FolderGit2 size={18} strokeWidth={1.6} color={colors.textSecondary} />
+                  <View style={styles.connectCopy}>
+                    <Text style={typography.label}>Need private repos or push?</Text>
+                    <Text style={typography.meta}>
+                      Add a GitHub token in Control to commit patches or access private repos.
+                    </Text>
+                  </View>
+                  <SpringButton
+                    label="Token"
+                    variant="secondary"
+                    size="sm"
+                    pill
+                    iconPosition="right"
+                    icon={<ArrowUpRight size={13} strokeWidth={1.8} color={colors.textPrimary} />}
+                    onPress={() => router.navigate('/control')}
+                  />
+                </View>
+              </SurfaceCard>
+            ) : null}
+          </View>
         </View>
       </ScrollView>
     </View>
@@ -960,6 +1092,40 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 0,
     gap: 2,
+  },
+  urlCard: {
+    gap: spacing.sm,
+  },
+  urlHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  urlTitleWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs + 2,
+  },
+  urlInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginTop: spacing.xs,
+  },
+  urlInput: {
+    ...typography.codeSmall,
+    color: colors.textPrimary,
+    flex: 1,
+    minWidth: 0,
+    minHeight: layout.minTouchTarget,
+    borderRadius: radii.md,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.bg,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    ...noFocusOutline,
   },
   repoSection: {
     gap: spacing.md,

@@ -28,7 +28,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Path } from 'react-native-svg';
 import {
   Activity,
+  Check,
   ChevronDown,
+  FileCode2,
+  Link2,
   MessageSquare,
   Plus,
   Square,
@@ -61,7 +64,10 @@ import {
   type PendingToolApproval,
 } from '@/agent';
 import {
+  extractGitHubRepoUrlFromText,
+  getRepoMetadata,
   getStagedPatchesForThread,
+  parseGitHubRepoUrl,
   parseRepoFullName,
   registerCloudTools,
   type RepoContext,
@@ -259,6 +265,19 @@ export default function CommandCanvasScreen() {
 
   const [liveRunOpen, setLiveRunOpen] = useState(false);
   const [liveRun, setLiveRun] = useState<LiveRunSnapshot | null>(null);
+
+  const [connectedChip, setConnectedChip] = useState<string | null>(null);
+  const [attachSheetOpen, setAttachSheetOpen] = useState(false);
+  const [attachMode, setAttachMode] = useState<'menu' | 'repo' | 'snippet'>('menu');
+  const [attachRepoDraft, setAttachRepoDraft] = useState('');
+  const [attachRepoBusy, setAttachRepoBusy] = useState(false);
+  const [attachRepoError, setAttachRepoError] = useState<string | null>(null);
+  const [snippetLabel, setSnippetLabel] = useState('');
+  const [snippetBody, setSnippetBody] = useState('');
+  const [attachedSnippet, setAttachedSnippet] = useState<{
+    label: string;
+    content: string;
+  } | null>(null);
 
   // Subtle dispatch pulse matching Stitch `.dispatch-pulse` when ready to send.
   const sendPulse = useSharedValue(1);
@@ -475,8 +494,8 @@ export default function CommandCanvasScreen() {
     !welcomeDismissed;
 
   useEffect(() => {
-    setTabBarHidden(showWelcome);
-  }, [showWelcome, setTabBarHidden]);
+    setTabBarHidden(showWelcome || keyboardVisible);
+  }, [showWelcome, keyboardVisible, setTabBarHidden]);
 
   const scrollToEndIfSticky = useCallback((animated = true) => {
     if (!stickToBottomRef.current) return;
@@ -563,15 +582,48 @@ export default function CommandCanvasScreen() {
     abortRef.current?.abort();
   };
 
-  const executeSend = async (trimmed: string, specForTurn: DesignSpec | null) => {
+  const connectRepoFromUrl = useCallback(
+    async (owner: string, repo: string): Promise<ProjectRecord> => {
+      const targetProject =
+        project ?? (await projectsRepo.getOrCreateDefaultProject());
+      const meta = await getRepoMetadata(owner, repo).catch(() => null);
+      const fullName = meta?.fullName ?? `${owner}/${repo}`;
+      const defaultBranch = meta?.defaultBranch ?? 'main';
+
+      const updated = await projectsRepo.updateProject(targetProject.id, {
+        repoFullName: fullName,
+        defaultBranch,
+      });
+      const nextProject: ProjectRecord = updated ?? {
+        ...targetProject,
+        repoFullName: fullName,
+        defaultBranch,
+      };
+      setProject(nextProject);
+      setProjectId(nextProject.id);
+      setConnectedChip(`Connected: ${fullName}`);
+      return nextProject;
+    },
+    [project],
+  );
+
+  const executeSend = async (
+    trimmed: string,
+    specForTurn: DesignSpec | null,
+    projectOverride?: ProjectRecord | null,
+  ) => {
     setErrorBanner(null);
     stickToBottomRef.current = true;
     lastPromptRef.current = trimmed;
     void haptics.light();
 
+    let activeProject = projectOverride ?? project;
+    const effectiveProjectId = activeProject?.id ?? projectId;
+
     let thread = activeThread;
     if (!thread) {
-      const pid = projectId ?? (await projectsRepo.getOrCreateDefaultProject()).id;
+      const pid =
+        effectiveProjectId ?? (await projectsRepo.getOrCreateDefaultProject()).id;
       thread = await threadsRepo.createThread({
         projectId: pid,
         title: deriveThreadTitle(trimmed),
@@ -599,7 +651,7 @@ export default function CommandCanvasScreen() {
     setStreaming(true);
     setStreamingText('');
 
-    const targetLabel = project?.repoFullName ?? 'Workspace';
+    const targetLabel = activeProject?.repoFullName ?? 'Workspace';
     setLiveRun(createInitialRunSnapshot(trimmed, targetLabel));
 
     const appendLog = (entry: string, stage?: LiveRunStageId, progress?: number) => {
@@ -653,14 +705,14 @@ export default function CommandCanvasScreen() {
 
     try {
       const registry = createToolRegistry();
-      const parsedRepo = project?.repoFullName
-        ? parseRepoFullName(project.repoFullName)
+      const parsedRepo = activeProject?.repoFullName
+        ? parseRepoFullName(activeProject.repoFullName)
         : null;
       const repoContext: RepoContext | null = parsedRepo
         ? {
             owner: parsedRepo.owner,
             repo: parsedRepo.repo,
-            branch: project?.defaultBranch || 'main',
+            branch: activeProject?.defaultBranch || 'main',
           }
         : null;
 
@@ -766,7 +818,7 @@ export default function CommandCanvasScreen() {
 
       const turnResult = await runAgentTurn({
         threadId: thread.id,
-        projectId,
+        projectId: effectiveProjectId,
         userPrompt: trimmed,
         history: historySnapshot,
         activeDesignSpec: specForTurn,
@@ -894,20 +946,86 @@ export default function CommandCanvasScreen() {
   };
 
   const handleSend = async (overridePrompt?: string) => {
-    const trimmed = (overridePrompt ?? promptText).trim();
-    if (!trimmed || streaming) return;
+    const rawTrimmed = (overridePrompt ?? promptText).trim();
+    if ((!rawTrimmed && !attachedSnippet) || streaming) return;
 
-    if (!approvedSpec && detectUiBuildPrompt(trimmed)) {
-      const draftSpec = createDefaultDesignSpec(trimmed);
+    const finalPrompt = attachedSnippet
+      ? `Attached context (${attachedSnippet.label}):\n\`\`\`\n${attachedSnippet.content}\n\`\`\`\n\n${rawTrimmed || 'Analyze the attached context.'}`
+      : rawTrimmed;
+
+    // Auto-detect GitHub repo URL in chat and connect it on the same turn.
+    let projectOverride: ProjectRecord | null = null;
+    const detectedRepo = extractGitHubRepoUrlFromText(rawTrimmed);
+    if (detectedRepo) {
+      try {
+        projectOverride = await connectRepoFromUrl(
+          detectedRepo.owner,
+          detectedRepo.repo,
+        );
+      } catch {
+        // Non-fatal: continue sending prompt even if metadata lookup failed.
+      }
+    }
+
+    if (!approvedSpec && detectUiBuildPrompt(finalPrompt)) {
+      const draftSpec = createDefaultDesignSpec(finalPrompt);
       setProposedSpec(draftSpec);
-      setPendingSpecPrompt(trimmed);
+      setPendingSpecPrompt(finalPrompt);
       setPromptText('');
+      setAttachedSnippet(null);
       void haptics.selection();
       return;
     }
 
     setPromptText('');
-    await executeSend(trimmed, approvedSpec);
+    setAttachedSnippet(null);
+    await executeSend(finalPrompt, approvedSpec, projectOverride);
+  };
+
+  const handleOpenAttachSheet = () => {
+    void haptics.selection();
+    setAttachMode('menu');
+    setAttachRepoError(null);
+    setAttachSheetOpen(true);
+  };
+
+  const handleAttachRepoSubmit = async () => {
+    const parsed = parseGitHubRepoUrl(attachRepoDraft);
+    if (!parsed) {
+      setAttachRepoError('Enter a valid GitHub URL (https://github.com/owner/repo) or owner/repo.');
+      void haptics.warning();
+      return;
+    }
+    setAttachRepoBusy(true);
+    setAttachRepoError(null);
+    try {
+      await connectRepoFromUrl(parsed.owner, parsed.repo);
+      setAttachRepoDraft('');
+      setAttachSheetOpen(false);
+      setAttachMode('menu');
+      void haptics.success();
+    } catch (error) {
+      setAttachRepoError(
+        error instanceof Error ? error.message : 'Failed to connect repository.',
+      );
+      void haptics.warning();
+    } finally {
+      setAttachRepoBusy(false);
+    }
+  };
+
+  const handleAttachSnippetSubmit = () => {
+    const content = snippetBody.trim();
+    if (!content) return;
+    setAttachedSnippet({
+      label: snippetLabel.trim() || 'snippet',
+      content,
+    });
+    setSnippetLabel('');
+    setSnippetBody('');
+    setAttachSheetOpen(false);
+    setAttachMode('menu');
+    void haptics.success();
   };
 
   const handleApproveSpec = async () => {
@@ -1028,7 +1146,7 @@ export default function CommandCanvasScreen() {
   return (
     <KeyboardAvoidingView
       style={[styles.screen, { paddingTop: Math.max(insets.top, spacing.sm) }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <View style={styles.container}>
         {/* Top Bar: Repo/Branch Pill + Auto Free Model Pill */}
@@ -1085,6 +1203,25 @@ export default function CommandCanvasScreen() {
                 accessibilityLabel="Dismiss error"
               >
                 <X size={14} strokeWidth={2} color={colors.statusError} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Subtle inline confirmation chip when a GitHub repo is auto-connected */}
+        {connectedChip ? (
+          <View style={styles.connectedChipWrap}>
+            <View style={[styles.connectedChip, innerEdgeHighlight]}>
+              <Check size={12} strokeWidth={2.2} color={colors.statusSuccess} />
+              <Text style={styles.connectedChipText} numberOfLines={1}>
+                {connectedChip}
+              </Text>
+              <Pressable
+                onPress={() => setConnectedChip(null)}
+                hitSlop={8}
+                accessibilityLabel="Dismiss connected chip"
+              >
+                <X size={12} strokeWidth={2} color={colors.textMuted} />
               </Pressable>
             </View>
           </View>
@@ -1303,6 +1440,24 @@ export default function CommandCanvasScreen() {
             { paddingBottom: keyboardVisible ? spacing.sm : spacing.md },
           ]}
         >
+          {attachedSnippet ? (
+            <View style={styles.snippetChipRow}>
+              <View style={[styles.snippetChip, innerEdgeHighlight]}>
+                <FileCode2 size={12} strokeWidth={1.8} color={colors.textSecondary} />
+                <Text style={styles.snippetChipText} numberOfLines={1}>
+                  {`${attachedSnippet.label} · ${attachedSnippet.content.split('\n').length} lines`}
+                </Text>
+                <Pressable
+                  onPress={() => setAttachedSnippet(null)}
+                  hitSlop={8}
+                  accessibilityLabel="Remove attached snippet"
+                >
+                  <X size={12} strokeWidth={2} color={colors.textMuted} />
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+
           <View
             style={[
               styles.composerPill,
@@ -1317,7 +1472,7 @@ export default function CommandCanvasScreen() {
               onFocus={() => setComposerFocused(true)}
               onBlur={() => setComposerFocused(false)}
               onSubmitEditing={() => {
-                if (canSend) void handleSend();
+                if (canSend || attachedSnippet) void handleSend();
               }}
               placeholder="Ask Callisto to code or patch..."
               placeholderTextColor={colors.textSecondary}
@@ -1328,12 +1483,9 @@ export default function CommandCanvasScreen() {
             />
 
             <Pressable
-              onPress={() => {
-                void haptics.selection();
-                router.navigate('/workspace');
-              }}
+              onPress={handleOpenAttachSheet}
               accessibilityRole="button"
-              accessibilityLabel="Attach repo context"
+              accessibilityLabel="Attach repo or snippet"
               style={({ pressed }) => [styles.attachBtn, pressed && styles.pressed]}
             >
               <PaperclipIcon color={colors.textSecondary} />
@@ -1354,13 +1506,13 @@ export default function CommandCanvasScreen() {
                   onPress={() => {
                     void handleSend();
                   }}
-                  disabled={!canSend}
+                  disabled={!canSend && !attachedSnippet}
                   accessibilityRole="button"
                   accessibilityLabel="Dispatch prompt"
                   style={({ pressed }) => [
                     styles.sendButton,
-                    !canSend && styles.sendButtonMuted,
-                    pressed && canSend && styles.pressed,
+                    !canSend && !attachedSnippet && styles.sendButtonMuted,
+                    pressed && (canSend || attachedSnippet) && styles.pressed,
                   ]}
                 >
                   <DispatchArrowIcon color={colors.accentInk} />
@@ -1474,6 +1626,174 @@ export default function CommandCanvasScreen() {
             </ScrollView>
           </View>
         </View>
+      </Modal>
+
+      {/* Attach Action Sheet (Link Repo URL / Paste Code Snippet) */}
+      <Modal
+        visible={attachSheetOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setAttachSheetOpen(false)}
+        statusBarTranslucent
+      >
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <Pressable
+            style={styles.modalDismiss}
+            onPress={() => setAttachSheetOpen(false)}
+          />
+          <View
+            style={[
+              styles.threadSheet,
+              innerEdgeHighlight,
+              { paddingBottom: Math.max(insets.bottom, spacing.lg) },
+            ]}
+          >
+            <View style={styles.grabber} />
+            <View style={styles.threadSheetHeader}>
+              <Text style={typography.titleMd}>
+                {attachMode === 'repo'
+                  ? 'Link GitHub Repo'
+                  : attachMode === 'snippet'
+                    ? 'Paste Code Snippet'
+                    : 'Attach Context'}
+              </Text>
+              {attachMode !== 'menu' ? (
+                <Pressable
+                  onPress={() => {
+                    setAttachMode('menu');
+                    setAttachRepoError(null);
+                  }}
+                  hitSlop={8}
+                >
+                  <Text style={styles.attachBackText}>Back</Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  onPress={() => setAttachSheetOpen(false)}
+                  hitSlop={8}
+                  accessibilityLabel="Close attach sheet"
+                >
+                  <X size={18} strokeWidth={1.75} color={colors.textSecondary} />
+                </Pressable>
+              )}
+            </View>
+
+            {attachMode === 'menu' ? (
+              <View style={styles.attachOptionList}>
+                <Pressable
+                  onPress={() => {
+                    void haptics.selection();
+                    setAttachMode('repo');
+                  }}
+                  style={({ pressed }) => [
+                    styles.attachOptionRow,
+                    innerEdgeHighlight,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Link2 size={18} strokeWidth={1.75} color={colors.textPrimary} />
+                  <View style={styles.attachOptionCopy}>
+                    <Text style={typography.label}>Link GitHub Repo URL</Text>
+                    <Text style={typography.meta}>
+                      Paste a public or private repo URL to connect immediately
+                    </Text>
+                  </View>
+                </Pressable>
+
+                <Pressable
+                  onPress={() => {
+                    void haptics.selection();
+                    setAttachMode('snippet');
+                  }}
+                  style={({ pressed }) => [
+                    styles.attachOptionRow,
+                    innerEdgeHighlight,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <FileCode2 size={18} strokeWidth={1.75} color={colors.textPrimary} />
+                  <View style={styles.attachOptionCopy}>
+                    <Text style={typography.label}>Paste Code Snippet</Text>
+                    <Text style={typography.meta}>
+                      Add code, logs, or file contents directly into your prompt
+                    </Text>
+                  </View>
+                </Pressable>
+              </View>
+            ) : attachMode === 'repo' ? (
+              <View style={styles.attachForm}>
+                <TextInput
+                  value={attachRepoDraft}
+                  onChangeText={setAttachRepoDraft}
+                  onSubmitEditing={() => {
+                    if (attachRepoDraft.trim() && !attachRepoBusy) {
+                      void handleAttachRepoSubmit();
+                    }
+                  }}
+                  placeholder="https://github.com/owner/repo"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoFocus
+                  keyboardType="url"
+                  returnKeyType="go"
+                  style={styles.attachInput}
+                />
+                {attachRepoError ? (
+                  <Text style={styles.errorBannerText}>{attachRepoError}</Text>
+                ) : null}
+                <SpringButton
+                  label="Connect Repo"
+                  variant="primary"
+                  size="md"
+                  pill
+                  fullWidth
+                  loading={attachRepoBusy}
+                  disabled={!attachRepoDraft.trim() || attachRepoBusy}
+                  onPress={() => {
+                    void handleAttachRepoSubmit();
+                  }}
+                />
+              </View>
+            ) : (
+              <View style={styles.attachForm}>
+                <TextInput
+                  value={snippetLabel}
+                  onChangeText={setSnippetLabel}
+                  placeholder="Filename or label (optional)"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={styles.attachInput}
+                />
+                <TextInput
+                  value={snippetBody}
+                  onChangeText={setSnippetBody}
+                  placeholder="Paste code, stack trace, or text..."
+                  placeholderTextColor={colors.textMuted}
+                  multiline
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  autoFocus
+                  textAlignVertical="top"
+                  style={[styles.attachInput, styles.attachSnippetArea]}
+                />
+                <SpringButton
+                  label="Attach to Prompt"
+                  variant="primary"
+                  size="md"
+                  pill
+                  fullWidth
+                  disabled={!snippetBody.trim()}
+                  onPress={handleAttachSnippetSubmit}
+                />
+              </View>
+            )}
+          </View>
+        </KeyboardAvoidingView>
       </Modal>
 
       <ApprovalSheet
@@ -1835,5 +2155,90 @@ const styles = StyleSheet.create({
   },
   threadRowTitleActive: {
     color: colors.textPrimary,
+  },
+  connectedChipWrap: {
+    paddingHorizontal: spacing.page,
+    paddingBottom: spacing.xs,
+  },
+  connectedChip: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.statusSuccessSubtle,
+    borderWidth: layout.borderWidth,
+    borderColor: 'rgba(16, 185, 129, 0.30)',
+  },
+  connectedChipText: {
+    ...typography.labelSm,
+    color: colors.statusSuccess,
+    includeFontPadding: false,
+  },
+  snippetChipRow: {
+    paddingBottom: spacing.xs,
+  },
+  snippetChip: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+  },
+  snippetChipText: {
+    ...typography.labelSm,
+    color: colors.textPrimary,
+    includeFontPadding: false,
+  },
+  attachBackText: {
+    ...typography.caption,
+    color: colors.textSecondary,
+    fontWeight: '500',
+  },
+  attachOptionList: {
+    gap: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
+  attachOptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderRadius: radii.lg,
+    backgroundColor: colors.bg,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+  },
+  attachOptionCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  attachForm: {
+    gap: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
+  attachInput: {
+    ...typography.codeSmall,
+    color: colors.textPrimary,
+    minHeight: layout.minTouchTarget,
+    borderRadius: radii.md,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.bg,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    ...noFocusOutline,
+  },
+  attachSnippetArea: {
+    minHeight: 120,
   },
 });

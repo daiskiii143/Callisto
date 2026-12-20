@@ -75,12 +75,107 @@ export class GitHubApiError extends Error {
   }
 }
 
+const RESERVED_GITHUB_PATHS = new Set([
+  'about',
+  'blog',
+  'collections',
+  'contact',
+  'enterprise',
+  'events',
+  'explore',
+  'features',
+  'issues',
+  'login',
+  'marketplace',
+  'new',
+  'notifications',
+  'organizations',
+  'pricing',
+  'pulls',
+  'search',
+  'security',
+  'settings',
+  'signup',
+  'sponsors',
+  'topics',
+  'trending',
+]);
+
+export interface ParsedRepoRef {
+  owner: string;
+  repo: string;
+  fullName: string;
+}
+
 export function parseRepoFullName(fullName: string): { owner: string; repo: string } | null {
   const parts = fullName.trim().split('/').filter(Boolean);
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
     return null;
   }
   return { owner: parts[0], repo: parts[1] };
+}
+
+/**
+ * Parses a GitHub repository URL or bare `owner/repo` string into `{ owner, repo, fullName }`.
+ * Strips trailing `.git` and `/`.
+ */
+export function parseGitHubRepoUrl(input: string): ParsedRepoRef | null {
+  let raw = input.trim();
+  if (!raw) return null;
+
+  // Strip protocol & github.com host if present.
+  raw = raw
+    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
+    .replace(/^(?:www\.)?github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '');
+
+  // Drop query strings / hashes.
+  raw = raw.split(/[?#]/)[0] ?? '';
+
+  // Strip leading/trailing slashes and trailing .git.
+  raw = raw.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').replace(/\/+$/g, '');
+
+  const parts = raw.split('/').filter(Boolean);
+  if (parts.length < 2) {
+    return null;
+  }
+  const owner = parts[0] ?? '';
+  const repo = (parts[1] ?? '').replace(/\.git$/i, '');
+
+  if (
+    !owner ||
+    !repo ||
+    RESERVED_GITHUB_PATHS.has(owner.toLowerCase()) ||
+    !/^[A-Za-z0-9_.-]+$/.test(owner) ||
+    !/^[A-Za-z0-9_.-]+$/.test(repo)
+  ) {
+    return null;
+  }
+
+  return { owner, repo, fullName: `${owner}/${repo}` };
+}
+
+/**
+ * Detects an explicit GitHub repository URL inside free-form chat text.
+ * Only matches URLs containing `github.com/owner/repo` to avoid false positives.
+ */
+export function extractGitHubRepoUrlFromText(text: string): ParsedRepoRef | null {
+  const match = text.match(
+    /(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#\s"'`),.;]|$)/i,
+  );
+  if (!match) {
+    return null;
+  }
+  const owner = match[1] ?? '';
+  const repo = (match[2] ?? '').replace(/\.git$/i, '');
+  if (
+    !owner ||
+    !repo ||
+    RESERVED_GITHUB_PATHS.has(owner.toLowerCase())
+  ) {
+    return null;
+  }
+  return { owner, repo, fullName: `${owner}/${repo}` };
 }
 
 function assertSafeRelativePath(path: string): string {
@@ -124,22 +219,26 @@ async function getRequiredPat(): Promise<string> {
 export async function githubRequest(
   endpoint: string,
   init: RequestInit = {},
-  options: { accept?: string } = {},
+  options: { accept?: string; allowAnonymous?: boolean } = {},
 ): Promise<Response> {
-  const token = await getRequiredPat();
+  const token = options.allowAnonymous
+    ? await getSecret('github_pat').catch(() => null)
+    : await getRequiredPat();
   const url = endpoint.startsWith('http')
     ? endpoint
     : `${GITHUB_API_BASE}${endpoint}`;
 
+  const headers: Record<string, string> = {
+    Accept: options.accept ?? 'application/vnd.github+json',
+    'X-GitHub-Api-Version': GITHUB_API_VERSION,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+    ...((init.headers as Record<string, string> | undefined) ?? {}),
+  };
+
   const response = await fetch(url, {
     ...init,
-    headers: {
-      Accept: options.accept ?? 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'X-GitHub-Api-Version': GITHUB_API_VERSION,
-      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init.headers ?? {}),
-    },
+    headers,
   });
 
   if (!response.ok) {
@@ -156,18 +255,27 @@ export async function githubRequest(
 
     if (response.status === 401) {
       throw new GitHubApiError(
-        `GitHub PAT rejected (401)${detail}. Update it in Control Hub.`,
+        token
+          ? `GitHub PAT rejected (401)${detail}. Update it in Control Hub.`
+          : `GitHub authentication required (401)${detail}. Add a token in Control Hub.`,
         401,
       );
     }
     if (response.status === 403) {
       throw new GitHubApiError(
-        `GitHub access denied or rate limited (403)${detail}.`,
+        token
+          ? `GitHub access denied or rate limited (403)${detail}.`
+          : `GitHub public API rate limit reached or repo is private (403)${detail}. Add a token in Control Hub for higher limits.`,
         403,
       );
     }
     if (response.status === 404) {
-      throw new GitHubApiError(`GitHub resource not found (404)${detail}.`, 404);
+      throw new GitHubApiError(
+        token
+          ? `GitHub resource not found (404)${detail}.`
+          : `Repository or file not found (404). If private, add a GitHub token in Control Hub.`,
+        404,
+      );
     }
     throw new GitHubApiError(
       `GitHub request failed (${response.status})${detail}.`,
@@ -256,8 +364,34 @@ export async function listUserRepos(limit = 30): Promise<GitHubRepoSummary[]> {
 }
 
 /**
+ * Fetches basic repository metadata (such as `default_branch`).
+ * Supports public repositories without a saved GitHub PAT.
+ */
+export async function getRepoMetadata(
+  owner: string,
+  repo: string,
+): Promise<{ fullName: string; defaultBranch: string; isPrivate: boolean }> {
+  const response = await githubRequest(
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    {},
+    { allowAnonymous: true },
+  );
+  const data = (await response.json()) as {
+    full_name?: string;
+    default_branch?: string;
+    private?: boolean;
+  };
+  return {
+    fullName: data.full_name ?? `${owner}/${repo}`,
+    defaultBranch: data.default_branch ?? 'main',
+    isPrivate: Boolean(data.private),
+  };
+}
+
+/**
  * Fetches and filters a repository tree, stripping noise such as node_modules,
  * build outputs, lockfiles, and binary assets.
+ * Supports public repositories without a saved GitHub PAT.
  */
 export async function getRepoTree(
   owner: string,
@@ -266,6 +400,8 @@ export async function getRepoTree(
 ): Promise<GitHubRepoTreeResult> {
   const response = await githubRequest(
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeBranchPath(branch)}?recursive=1`,
+    {},
+    { allowAnonymous: true },
   );
   const data = (await response.json()) as {
     sha: string;
@@ -317,6 +453,7 @@ export function formatCompactRepoMap(
 
 /**
  * Reads a UTF-8 file from GitHub Contents API using safe Hermes base64 decoding.
+ * Supports public repositories without a saved GitHub PAT.
  */
 export async function readFile(
   owner: string,
@@ -327,6 +464,8 @@ export async function readFile(
   const encodedPath = encodePathSegments(path);
   const response = await githubRequest(
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+    {},
+    { allowAnonymous: true },
   );
   const data = (await response.json()) as {
     type?: string;

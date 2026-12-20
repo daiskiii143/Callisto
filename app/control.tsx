@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -36,8 +38,9 @@ import {
   SpringButton,
   SurfaceCard,
   TraceInspector,
+  useChrome,
 } from '@/components';
-import { verifyGitHubToken } from '@/cloud';
+import { getRepoMetadata, parseGitHubRepoUrl, verifyGitHubToken } from '@/cloud';
 import {
   addMcpServer,
   deleteMcpServer,
@@ -90,6 +93,9 @@ const PROVIDER_PLACEHOLDERS: Record<ProviderId, string> = {
   custom: 'Optional bearer token',
 };
 
+const GITHUB_TOKEN_CREATE_URL =
+  'https://github.com/settings/tokens/new?scopes=repo&description=Callisto';
+
 type FeedbackTone = 'neutral' | 'success' | 'error';
 
 interface FeedbackBanner {
@@ -101,8 +107,10 @@ export default function ControlHubScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const reducedMotion = useReducedMotion();
+  const { setTabBarHidden } = useChrome();
 
   const [loading, setLoading] = useState(true);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [vaultStatus, setVaultStatus] = useState<Partial<Record<SecretSlot, VaultSlotStatus>>>({});
   const [keyDrafts, setKeyDrafts] = useState<Partial<Record<SecretSlot, string>>>({});
   const [busySlot, setBusySlot] = useState<SecretSlot | null>(null);
@@ -115,6 +123,9 @@ export default function ControlHubScreen() {
   const [customModelDraft, setCustomModelDraft] = useState('');
 
   const [project, setProject] = useState<ProjectRecord | null>(null);
+  const [repoUrlDraft, setRepoUrlDraft] = useState('');
+  const [connectingRepo, setConnectingRepo] = useState(false);
+  const [editingRepoUrl, setEditingRepoUrl] = useState(false);
   const [agentRules, setAgentRules] = useState('');
   const [savingRules, setSavingRules] = useState(false);
 
@@ -252,6 +263,27 @@ export default function ControlHubScreen() {
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent =
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, () => {
+      setKeyboardVisible(true);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardVisible(false);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    setTabBarHidden(keyboardVisible);
+  }, [keyboardVisible, setTabBarHidden]);
+
   useFocusEffect(
     useCallback(() => {
       void Promise.all([
@@ -265,7 +297,10 @@ export default function ControlHubScreen() {
       if (project?.id) {
         void loadTraces(project.id);
       }
-    }, [project?.id, loadTraces, refreshVault]),
+      return () => {
+        setTabBarHidden(false);
+      };
+    }, [project?.id, loadTraces, refreshVault, setTabBarHidden]),
   );
 
   const handleSelectProvider = async (providerId: ProviderId) => {
@@ -368,6 +403,59 @@ export default function ControlHubScreen() {
       showFeedback(message, 'error');
     } finally {
       setBusySlot(null);
+    }
+  };
+
+  const handleConnectRepoByUrl = async () => {
+    const parsed = parseGitHubRepoUrl(repoUrlDraft);
+    if (!parsed) {
+      showFeedback(
+        'Enter a valid GitHub URL (https://github.com/owner/repo) or owner/repo.',
+        'error',
+      );
+      void haptics.warning();
+      return;
+    }
+    setConnectingRepo(true);
+    setFeedback(null);
+    try {
+      const target =
+        project ?? (await projectsRepo.getOrCreateDefaultProject());
+      const meta = await getRepoMetadata(parsed.owner, parsed.repo).catch(() => null);
+      const fullName = meta?.fullName ?? parsed.fullName;
+      const defaultBranch = meta?.defaultBranch ?? 'main';
+
+      const updated = await projectsRepo.updateProject(target.id, {
+        repoFullName: fullName,
+        defaultBranch,
+      });
+      setProject(
+        updated ?? {
+          ...target,
+          repoFullName: fullName,
+          defaultBranch,
+        },
+      );
+      setRepoUrlDraft('');
+      setEditingRepoUrl(false);
+      void haptics.success();
+      showFeedback(`Connected ${fullName} · ${defaultBranch}`, 'success');
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Failed to connect repository.';
+      void haptics.warning();
+      showFeedback(message, 'error');
+    } finally {
+      setConnectingRepo(false);
+    }
+  };
+
+  const handleOpenCreateToken = async () => {
+    void haptics.light();
+    try {
+      await Linking.openURL(GITHUB_TOKEN_CREATE_URL);
+    } catch {
+      showFeedback('Could not open GitHub in browser.', 'error');
     }
   };
 
@@ -538,7 +626,7 @@ export default function ControlHubScreen() {
   return (
     <KeyboardAvoidingView
       style={[styles.screen, { paddingTop: insets.top }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <ScrollView
         contentContainerStyle={styles.content}
@@ -902,10 +990,116 @@ export default function ControlHubScreen() {
           }
         >
           <View style={styles.formStack}>
+            {/* Connected Repo / Direct Paste Repo URL */}
             <View style={styles.fieldGroup}>
-              <Text style={styles.fieldLabel}>
-                {hasGitHub ? 'Replace access token' : 'Personal access token'}
-              </Text>
+              <Text style={styles.fieldLabel}>Repository</Text>
+              {project?.repoFullName && !editingRepoUrl ? (
+                <View style={styles.repoStatusRow}>
+                  <View style={styles.repoStatusCopy}>
+                    <Text style={typography.label} numberOfLines={1}>
+                      {project.repoFullName}
+                    </Text>
+                    <Text style={styles.slotDescription}>
+                      {`Branch: ${project.defaultBranch || 'main'}`}
+                    </Text>
+                  </View>
+                  <View style={styles.repoActionsRow}>
+                    <SpringButton
+                      label="Change"
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => {
+                        void haptics.selection();
+                        setEditingRepoUrl(true);
+                      }}
+                    />
+                    <SpringButton
+                      label="Files"
+                      variant="secondary"
+                      size="sm"
+                      iconPosition="right"
+                      icon={
+                        <ArrowUpRight
+                          size={13}
+                          strokeWidth={1.75}
+                          color={colors.textPrimary}
+                        />
+                      }
+                      onPress={() => router.navigate('/workspace')}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.fieldGroup}>
+                  <View style={styles.customRow}>
+                    <TextInput
+                      value={repoUrlDraft}
+                      onChangeText={setRepoUrlDraft}
+                      onSubmitEditing={() => {
+                        if (repoUrlDraft.trim() && !connectingRepo) {
+                          void handleConnectRepoByUrl();
+                        }
+                      }}
+                      placeholder="https://github.com/owner/repo"
+                      placeholderTextColor={colors.textMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      keyboardType="url"
+                      returnKeyType="go"
+                      style={[styles.input, styles.monoInput, styles.flex1]}
+                    />
+                    <SpringButton
+                      label="Connect"
+                      variant="primary"
+                      size="sm"
+                      loading={connectingRepo}
+                      disabled={!repoUrlDraft.trim() || connectingRepo}
+                      onPress={() => {
+                        void handleConnectRepoByUrl();
+                      }}
+                    />
+                  </View>
+                  {editingRepoUrl && project?.repoFullName ? (
+                    <Pressable
+                      onPress={() => setEditingRepoUrl(false)}
+                      hitSlop={6}
+                    >
+                      <Text style={styles.miniActionText}>Cancel</Text>
+                    </Pressable>
+                  ) : null}
+                  <Text style={styles.slotDescription}>
+                    Public repos work immediately without a token.
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            <View style={styles.divider} />
+
+            {/* Optional GitHub Token for pushing / private repos */}
+            <View style={styles.fieldGroup}>
+              <View style={styles.modelHeaderRow}>
+                <Text style={styles.fieldLabel}>
+                  {hasGitHub
+                    ? 'Replace access token'
+                    : 'Access token (optional for private/push)'}
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    void handleOpenCreateToken();
+                  }}
+                  style={styles.miniActionBtn}
+                  accessibilityRole="link"
+                  accessibilityLabel="Create token on GitHub"
+                >
+                  <Text style={styles.createTokenLink}>Create token on GitHub</Text>
+                  <ArrowUpRight
+                    size={12}
+                    strokeWidth={1.8}
+                    color={colors.textPrimary}
+                  />
+                </Pressable>
+              </View>
               <TextInput
                 value={keyDrafts.github_pat ?? ''}
                 onChangeText={(text) =>
@@ -952,29 +1146,6 @@ export default function ControlHubScreen() {
                   />
                 ) : null}
               </View>
-            </View>
-
-            <View style={styles.repoStatusRow}>
-              <View style={styles.repoStatusCopy}>
-                <Text style={styles.fieldLabel}>Connected repo</Text>
-                <Text style={typography.label} numberOfLines={1}>
-                  {project?.repoFullName ?? 'None selected'}
-                </Text>
-              </View>
-              <SpringButton
-                label="Files"
-                variant="secondary"
-                size="sm"
-                iconPosition="right"
-                icon={
-                  <ArrowUpRight
-                    size={13}
-                    strokeWidth={1.75}
-                    color={colors.textPrimary}
-                  />
-                }
-                onPress={() => router.navigate('/workspace')}
-              />
             </View>
           </View>
         </SurfaceCard>
@@ -1526,13 +1697,23 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: spacing.md,
     paddingTop: spacing.xs,
-    borderTopWidth: layout.borderWidth,
-    borderTopColor: colors.border,
   },
   repoStatusCopy: {
     flex: 1,
     minWidth: 0,
     gap: 2,
+  },
+  repoActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    flexShrink: 0,
+  },
+  createTokenLink: {
+    ...typography.caption,
+    color: colors.textPrimary,
+    fontWeight: '500',
+    includeFontPadding: false,
   },
   advancedStack: {
     gap: spacing.md,

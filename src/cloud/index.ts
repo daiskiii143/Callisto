@@ -9,15 +9,19 @@ export {
 export {
   GitHubApiError,
   commitFilesAtomic,
+  extractGitHubRepoUrlFromText,
   formatCompactRepoMap,
   formatRepoContext,
+  getRepoMetadata,
   getRepoTree,
   githubRequest,
   listUserRepos,
+  parseGitHubRepoUrl,
   parseRepoFullName,
   readFile,
   verifyGitHubToken,
 } from './github';
+export type { ParsedRepoRef } from './github';
 export { applySearchReplacePatch, buildUnifiedDiff } from './patcher';
 export {
   getStagedPatchesForThread,
