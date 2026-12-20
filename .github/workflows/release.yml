@@ -70,14 +70,14 @@ jobs:
             let text = fs.readFileSync(file, "utf8");
             if (!text.includes("MYAPP_UPLOAD_STORE_FILE")) {
               const releaseSigningBlock = `
-        release {
-            if (project.hasProperty("MYAPP_UPLOAD_STORE_FILE")) {
-                storeFile file(MYAPP_UPLOAD_STORE_FILE)
-                storePassword MYAPP_UPLOAD_STORE_PASSWORD
-                keyAlias MYAPP_UPLOAD_KEY_ALIAS
-                keyPassword MYAPP_UPLOAD_KEY_PASSWORD
-            }
-        }`;
+                release {
+                    if (project.hasProperty("MYAPP_UPLOAD_STORE_FILE")) {
+                        storeFile file(MYAPP_UPLOAD_STORE_FILE)
+                        storePassword MYAPP_UPLOAD_STORE_PASSWORD
+                        keyAlias MYAPP_UPLOAD_KEY_ALIAS
+                        keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+                    }
+                }`;
               const prevAfterSigning = text;
               text = text.replace(
                 /signingConfigs\s*\{/,
