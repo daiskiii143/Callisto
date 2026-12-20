@@ -33,7 +33,7 @@ import {
   type LivingIndicatorState,
 } from '@/motion';
 import { projectsRepo, type ProjectRecord } from '@/storage';
-import { colors, layout, radii, spacing, typography } from '@/theme';
+import { colors, layout, noFocusOutline, radii, spacing, typography } from '@/theme';
 
 type ViewportMode = 'mobile' | 'desktop';
 
@@ -183,12 +183,13 @@ export default function PreviewScreen() {
         { paddingTop: insets.top, paddingBottom: spacing.md },
       ]}
     >
-      <View style={styles.header}>
-        <Text style={typography.display}>Preview</Text>
-        <LivingIndicator state={indicatorState} label={indicatorLabel} />
-      </View>
+      <View style={styles.inner}>
+        <View style={styles.header}>
+          <Text style={typography.headline}>Preview</Text>
+          <LivingIndicator state={indicatorState} label={indicatorLabel} />
+        </View>
 
-      <View style={styles.urlBarRow}>
+        <View style={styles.urlBarRow}>
         <TextInput
           value={urlInput}
           onChangeText={(text) => {
@@ -222,6 +223,7 @@ export default function PreviewScreen() {
           label="Go"
           variant="primary"
           size="sm"
+          pill
           onPress={() => {
             void handleLoadUrl();
           }}
@@ -235,6 +237,7 @@ export default function PreviewScreen() {
           <SpringButton
             label="Mobile"
             size="sm"
+            pill
             variant={viewportMode === 'mobile' ? 'primary' : 'secondary'}
             haptic="selection"
             icon={
@@ -251,6 +254,7 @@ export default function PreviewScreen() {
           <SpringButton
             label="Desktop"
             size="sm"
+            pill
             variant={viewportMode === 'desktop' ? 'primary' : 'secondary'}
             haptic="selection"
             icon={
@@ -304,6 +308,7 @@ export default function PreviewScreen() {
                 label="Back to Canvas"
                 variant="secondary"
                 size="sm"
+                style={styles.centerButton}
                 icon={<ArrowLeft size={14} strokeWidth={1.75} color={colors.textPrimary} />}
                 onPress={() => router.navigate('/')}
               />
@@ -381,6 +386,7 @@ export default function PreviewScreen() {
           </View>
         )}
       </Animated.View>
+      </View>
     </View>
   );
 }
@@ -389,8 +395,14 @@ const styles = StyleSheet.create({
   screen: {
     flex: 1,
     backgroundColor: colors.bg,
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.lg,
+    paddingHorizontal: spacing.page,
+    paddingTop: spacing.xl,
+  },
+  inner: {
+    flex: 1,
+    width: '100%',
+    maxWidth: 448,
+    alignSelf: 'center',
     gap: spacing.md,
   },
   header: {
@@ -403,12 +415,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-    borderRadius: radii.md,
+    borderRadius: radii.full,
     borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
+    borderColor: colors.innerHighlight,
     backgroundColor: colors.surface,
     padding: spacing.xs,
-    paddingLeft: spacing.md,
+    paddingLeft: spacing.lg,
   },
   urlInput: {
     ...typography.codeSmall,
@@ -416,6 +428,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 36,
     paddingVertical: 0,
+    ...noFocusOutline,
   },
   urlError: {
     ...typography.caption,
@@ -476,6 +489,9 @@ const styles = StyleSheet.create({
     ...typography.bodySecondary,
     textAlign: 'center',
     maxWidth: 280,
+  },
+  centerButton: {
+    alignSelf: 'center',
   },
   errorActions: {
     flexDirection: 'row',

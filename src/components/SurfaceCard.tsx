@@ -18,13 +18,13 @@ import Animated, {
 import { ChevronDown } from 'lucide-react-native';
 
 import { haptics, motionTiming, springConfig } from '@/motion';
-import { colors, layout, radii, spacing } from '@/theme';
+import { colors, innerEdgeHighlight, layout, radii, spacing } from '@/theme';
 
 export interface SurfaceCardProps {
   children?: React.ReactNode;
   /** Optional header slot rendered above children (and used as toggle trigger when collapsible). */
   header?: React.ReactNode;
-  /** Use elevated surface background (#1A1A1F) instead of default (#121215). */
+  /** Use elevated surface background (#16161B) instead of default (#0E0E12). */
   elevated?: boolean;
   /** Highlight border with borderStrong. */
   active?: boolean;
@@ -100,6 +100,7 @@ export function SurfaceCard({
       layout={reducedMotion ? undefined : cardLayoutTransition}
       style={[
         styles.card,
+        innerEdgeHighlight,
         {
           backgroundColor: elevated ? colors.surfaceElevated : colors.surface,
           borderColor,

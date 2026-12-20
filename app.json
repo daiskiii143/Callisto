@@ -2,11 +2,11 @@
   "expo": {
     "name": "Callisto",
     "slug": "callisto",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "scheme": "callisto",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
-    "backgroundColor": "#0B0B0D",
+    "backgroundColor": "#060608",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.callisto.mobile",
@@ -14,11 +14,11 @@
     },
     "android": {
       "package": "com.callisto.mobile",
-      "versionCode": 2,
+      "versionCode": 3,
       "softwareKeyboardLayoutMode": "resize",
       "userInterfaceStyle": "dark",
       "adaptiveIcon": {
-        "backgroundColor": "#0B0B0D"
+        "backgroundColor": "#060608"
       }
     },
     "plugins": ["expo-router", "expo-secure-store", "expo-sqlite"],

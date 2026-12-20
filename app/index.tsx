@@ -13,10 +13,21 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from 'react-native';
+import Animated, {
+  Easing,
+  cancelAnimation,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withTiming,
+} from 'react-native-reanimated';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Svg, { Path } from 'react-native-svg';
 import {
-  ArrowUp,
+  Activity,
   ChevronDown,
   MessageSquare,
   Plus,
@@ -26,9 +37,15 @@ import {
 
 import {
   ApprovalSheet,
+  LiveRunModal,
   ModelPickerSheet,
   SpringButton,
   SurfaceCard,
+  WaveMeshCanvas,
+  WelcomeConnectView,
+  useChrome,
+  type LiveRunSnapshot,
+  type LiveRunStageId,
 } from '@/components';
 import {
   approveDesignSpec,
@@ -41,7 +58,7 @@ import {
   type DesignSpec,
   type PendingToolApproval,
 } from '@/agent';
-import { LivingIndicator, haptics, type LivingIndicatorState } from '@/motion';
+import { haptics } from '@/motion';
 import {
   AUTO_FREE_MODEL_ID,
   PROVIDER_DEFAULTS,
@@ -61,57 +78,144 @@ import {
   threadsRepo,
   type MessageRecord,
   type ModelRoutingConfig,
+  type ProjectRecord,
   type ProviderId,
   type ThreadRecord,
 } from '@/storage';
-import { colors, layout, radii, spacing, typography } from '@/theme';
+import {
+  colors,
+  innerEdgeHighlight,
+  layout,
+  noFocusOutline,
+  radii,
+  spacing,
+  typography,
+} from '@/theme';
 
-const STARTER_CHIPS = [
-  'Build a portfolio site',
-  'Explain a repo file',
-  'Draft a landing page',
+const QUICK_PILLS = [
+  { label: 'New project', prompt: 'Scaffold a new project' },
+  { label: 'Patch repo', prompt: 'Patch existing repository' },
 ] as const;
 
 function formatLatency(ms: number | null): string | null {
-  if (ms === null || ms < 0) {
-    return null;
-  }
+  if (ms === null || ms < 0) return null;
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
 }
 
 function formatTokens(input: number | null, output: number | null): string | null {
-  if (input === null && output === null) {
-    return null;
-  }
+  if (input === null && output === null) return null;
   const total = (input ?? 0) + (output ?? 0);
-  if (total <= 0) {
-    return null;
-  }
-  return `${total} tok`;
+  return total > 0 ? `${total} tok` : null;
 }
 
 function formatCost(cost: number | null): string | null {
-  if (cost === null || cost <= 0) {
-    return null;
-  }
+  if (cost === null || cost <= 0) return null;
   return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(3)}`;
 }
 
 function deriveThreadTitle(prompt: string): string {
   const clean = prompt.replace(/\s+/g, ' ').trim();
-  if (!clean) {
-    return 'New chat';
-  }
+  if (!clean) return 'New chat';
   return clean.length > 42 ? `${clean.slice(0, 42).trimEnd()}...` : clean;
+}
+
+function deriveRepoShortLabel(project: ProjectRecord | null): string {
+  if (project?.repoFullName) {
+    const parts = project.repoFullName.split('/');
+    const repo = parts[1] ?? project.repoFullName;
+    return `${repo} · ${project.defaultBranch || 'main'}`;
+  }
+  return 'Callisto · main';
+}
+
+function createInitialRunSnapshot(prompt: string, targetLabel: string): LiveRunSnapshot {
+  const cleanPrompt = prompt.replace(/\s+/g, ' ').trim();
+  const shortSummary =
+    cleanPrompt.length > 36 ? `${cleanPrompt.slice(0, 36).trimEnd()}...` : cleanPrompt;
+  return {
+    targetLabel,
+    subtitle: shortSummary || 'Active run',
+    status: 'running',
+    activeStage: 'thinking',
+    progress: 0.24,
+    stageNotes: {
+      thinking: 'Analyzing prompt and workspace context',
+      reading: 'Inspecting project rules and model route',
+      patching: 'Preparing response and edits',
+      checks: 'Typecheck & build verification queued',
+    },
+    logs: ['Started run'],
+  };
+}
+
+function BreathingStatusDot({ color }: { color: string }) {
+  const reducedMotion = useReducedMotion();
+  const breath = useSharedValue(0.6);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      breath.value = 1;
+      return;
+    }
+    breath.value = withRepeat(
+      withSequence(
+        withTiming(1, { duration: 1100, easing: Easing.inOut(Easing.sin) }),
+        withTiming(0.6, { duration: 1100, easing: Easing.inOut(Easing.sin) }),
+      ),
+      -1,
+      false,
+    );
+    return () => cancelAnimation(breath);
+  }, [breath, reducedMotion]);
+
+  const style = useAnimatedStyle(() => ({
+    opacity: breath.value,
+    transform: [{ scale: 0.9 + (breath.value - 0.6) * 0.75 }],
+  }));
+
+  return <Animated.View style={[styles.statusDot, { backgroundColor: color }, style]} />;
+}
+
+function DispatchArrowIcon({ color }: { color: string }) {
+  return (
+    <Svg width={16} height={16} viewBox="0 0 16 16" fill="none">
+      <Path
+        d="M8 12.5V3.5M8 3.5L4.25 7.25M8 3.5L11.75 7.25"
+        stroke={color}
+        strokeWidth={1.6}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Svg>
+  );
+}
+
+function PaperclipIcon({ color }: { color: string }) {
+  return (
+    <Svg width={16} height={16} viewBox="0 0 16 16" fill="none">
+      <Path
+        d="M11.5 7.25L7.25 11.5C6.15 12.6 4.35 12.6 3.25 11.5C2.15 10.4 2.15 8.6 3.25 7.5L8.25 2.5C9 1.75 10.25 1.75 11 2.5C11.75 3.25 11.75 4.5 11 5.25L6.25 10C5.9 10.35 5.35 10.35 5 10C4.65 9.65 4.65 9.1 5 8.75L9.25 4.5"
+        stroke={color}
+        strokeWidth={1.4}
+        strokeLinecap="round"
+      />
+    </Svg>
+  );
 }
 
 export default function CommandCanvasScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
+  const reducedMotion = useReducedMotion();
+  const { setTabBarHidden } = useChrome();
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const composerInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const abortRef = useRef<AbortController | null>(null);
   const stickToBottomRef = useRef(true);
+  const lastPromptRef = useRef<string | null>(null);
 
+  const [initialized, setInitialized] = useState(false);
+  const [project, setProject] = useState<ProjectRecord | null>(null);
   const [projectId, setProjectId] = useState<string | null>(null);
   const [agentRules, setAgentRules] = useState('');
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
@@ -122,21 +226,52 @@ export default function CommandCanvasScreen() {
   const [routing, setRouting] = useState<ModelRoutingConfig>(DEFAULT_MODEL_ROUTING);
   const [cachedModels, setCachedModels] = useState<ModelOption[]>([]);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
-  const [hasActiveKey, setHasActiveKey] = useState<boolean>(true);
+  const [hasActiveKey, setHasActiveKey] = useState(false);
+  const [hasGithubPat, setHasGithubPat] = useState(false);
+  const [welcomeDismissed, setWelcomeDismissed] = useState(false);
+
   const [promptText, setPromptText] = useState('');
+  const [composerFocused, setComposerFocused] = useState(false);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
 
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
-  const [statusState, setStatusState] = useState<LivingIndicatorState>('idle');
-  const [statusLabel, setStatusLabel] = useState('Ready');
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
   const [proposedSpec, setProposedSpec] = useState<DesignSpec | null>(null);
   const [pendingSpecPrompt, setPendingSpecPrompt] = useState<string | null>(null);
   const [approvedSpec, setApprovedSpec] = useState<DesignSpec | null>(null);
   const [pendingApproval, setPendingApproval] =
     useState<PendingToolApproval | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
+
+  const [liveRunOpen, setLiveRunOpen] = useState(false);
+  const [liveRun, setLiveRun] = useState<LiveRunSnapshot | null>(null);
+
+  // Subtle dispatch pulse matching Stitch `.dispatch-pulse` when ready to send.
+  const sendPulse = useSharedValue(1);
+  const canSend = promptText.trim().length > 0 && !streaming;
+
+  useEffect(() => {
+    if (!canSend || reducedMotion) {
+      cancelAnimation(sendPulse);
+      sendPulse.value = 1;
+      return;
+    }
+    sendPulse.value = withRepeat(
+      withSequence(
+        withTiming(1.06, { duration: 1000, easing: Easing.out(Easing.cubic) }),
+        withTiming(1, { duration: 1000, easing: Easing.inOut(Easing.cubic) }),
+      ),
+      -1,
+      false,
+    );
+    return () => cancelAnimation(sendPulse);
+  }, [canSend, reducedMotion, sendPulse]);
+
+  const sendPulseStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: sendPulse.value }],
+  }));
 
   useEffect(() => {
     const showEvent =
@@ -185,43 +320,58 @@ export default function CommandCanvasScreen() {
         argsJson: pending.argsJson,
       });
     } catch {
-      // Keep UI responsive if check fails.
+      // Keep UI responsive.
     }
   }, []);
 
   const refreshConfigAndKey = useCallback(async () => {
     try {
-      const [cfg, proj] = await Promise.all([
+      const [cfg, proj, gh] = await Promise.all([
         settingsRepo.getModelRoutingConfig(),
         projectsRepo.getOrCreateDefaultProject(),
+        getSecret('github_pat').catch(() => null),
       ]);
       setRouting(cfg);
+      setProject(proj);
       setProjectId(proj.id);
       setAgentRules(proj.agentRules);
+      setHasGithubPat(Boolean(gh));
 
       const [key, cached] = await Promise.all([
         PROVIDER_DEFAULTS[cfg.activeProvider].requiresApiKey
-          ? getSecret(cfg.activeProvider)
+          ? getSecret(cfg.activeProvider).catch(() => null)
           : Promise.resolve(cfg.customBaseUrl.trim() ? 'ok' : null),
         getCachedModels(cfg.activeProvider),
       ]);
       setHasActiveKey(Boolean(key));
       setCachedModels(cached.models);
     } catch {
-      // Leave prior state intact; surface errors on explicit actions.
+      // Leave prior state intact.
     }
   }, []);
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const proj = await projectsRepo.getOrCreateDefaultProject();
+      const [proj, cfg, gh] = await Promise.all([
+        projectsRepo.getOrCreateDefaultProject(),
+        settingsRepo.getModelRoutingConfig(),
+        getSecret('github_pat').catch(() => null),
+      ]);
+      setProject(proj);
       setProjectId(proj.id);
       setAgentRules(proj.agentRules);
+      setRouting(cfg);
+      setHasGithubPat(Boolean(gh));
 
-      const existingThreads = await threadsRepo.listThreads({
-        projectId: proj.id,
-        limit: 30,
-      });
+      const [key, cached, existingThreads] = await Promise.all([
+        PROVIDER_DEFAULTS[cfg.activeProvider].requiresApiKey
+          ? getSecret(cfg.activeProvider).catch(() => null)
+          : Promise.resolve(cfg.customBaseUrl.trim() ? 'ok' : null),
+        getCachedModels(cfg.activeProvider),
+        threadsRepo.listThreads({ projectId: proj.id, limit: 30 }),
+      ]);
+      setHasActiveKey(Boolean(key));
+      setCachedModels(cached.models);
 
       let current = existingThreads[0] ?? null;
       if (!current) {
@@ -239,11 +389,10 @@ export default function CommandCanvasScreen() {
       setMessages(threadMsgs);
       await loadPendingApprovalForThread(current.id);
     } catch (error) {
-      const msg =
-        error instanceof Error ? error.message : 'Could not load chats.';
+      const msg = error instanceof Error ? error.message : 'Could not load chats.';
       setErrorBanner(msg);
-      setStatusState('error');
-      setStatusLabel('Error');
+    } finally {
+      setInitialized(true);
     }
   }, [loadPendingApprovalForThread]);
 
@@ -257,13 +406,27 @@ export default function CommandCanvasScreen() {
   useFocusEffect(
     useCallback(() => {
       void refreshConfigAndKey();
-    }, [refreshConfigAndKey]),
+      return () => {
+        setTabBarHidden(false);
+      };
+    }, [refreshConfigAndKey, setTabBarHidden]),
   );
 
+  const visibleMessages = messages.filter((m) => m.role !== 'system');
+  const showWelcome =
+    initialized &&
+    !hasActiveKey &&
+    !hasGithubPat &&
+    visibleMessages.length === 0 &&
+    !streaming &&
+    !welcomeDismissed;
+
+  useEffect(() => {
+    setTabBarHidden(showWelcome);
+  }, [showWelcome, setTabBarHidden]);
+
   const scrollToEndIfSticky = useCallback((animated = true) => {
-    if (!stickToBottomRef.current) {
-      return;
-    }
+    if (!stickToBottomRef.current) return;
     requestAnimationFrame(() => {
       scrollRef.current?.scrollToEnd({ animated });
     });
@@ -292,10 +455,6 @@ export default function CommandCanvasScreen() {
       setHasActiveKey(Boolean(key));
       setCachedModels(cached.models);
       setErrorBanner(null);
-      if (statusState === 'error') {
-        setStatusState('idle');
-        setStatusLabel('Ready');
-      }
     } catch (error) {
       setErrorBanner(
         error instanceof Error ? error.message : 'Could not switch model.',
@@ -304,9 +463,7 @@ export default function CommandCanvasScreen() {
   };
 
   const handleSelectThread = async (thread: ThreadRecord) => {
-    if (streaming) {
-      return;
-    }
+    if (streaming) return;
     void haptics.selection();
     setThreadSheetOpen(false);
     setErrorBanner(null);
@@ -322,15 +479,14 @@ export default function CommandCanvasScreen() {
   };
 
   const handleNewThread = async () => {
-    if (streaming) {
-      return;
-    }
+    if (streaming) return;
     void haptics.light();
     setThreadSheetOpen(false);
     setErrorBanner(null);
     setProposedSpec(null);
     setPendingSpecPrompt(null);
     setApprovedSpec(null);
+    setLiveRun(null);
     const pid = projectId ?? (await projectsRepo.getOrCreateDefaultProject()).id;
     const created = await threadsRepo.createThread({
       projectId: pid,
@@ -341,8 +497,6 @@ export default function CommandCanvasScreen() {
     setActiveThread(created);
     setMessages([]);
     setPendingApproval(null);
-    setStatusState('idle');
-    setStatusLabel('Ready');
   };
 
   const handleStop = () => {
@@ -353,6 +507,7 @@ export default function CommandCanvasScreen() {
   const executeSend = async (trimmed: string, specForTurn: DesignSpec | null) => {
     setErrorBanner(null);
     stickToBottomRef.current = true;
+    lastPromptRef.current = trimmed;
     void haptics.light();
 
     let thread = activeThread;
@@ -410,12 +565,30 @@ export default function CommandCanvasScreen() {
     abortRef.current = controller;
     setStreaming(true);
     setStreamingText('');
-    setStatusState('thinking');
-    setStatusLabel('Thinking');
+
+    const targetLabel = project?.repoFullName ?? 'Workspace';
+    setLiveRun(createInitialRunSnapshot(trimmed, targetLabel));
 
     let receivedFirstToken = false;
+    const appendLog = (entry: string, stage?: LiveRunStageId, progress?: number) => {
+      setLiveRun((prev) => {
+        if (!prev) return prev;
+        const logs =
+          prev.logs[prev.logs.length - 1] === entry
+            ? prev.logs
+            : [...prev.logs.slice(-15), entry];
+        return {
+          ...prev,
+          activeStage: stage ?? prev.activeStage,
+          progress: progress ?? prev.progress,
+          logs,
+        };
+      });
+    };
 
     try {
+      appendLog(`Routing via ${getModelShortLabel(routing.activeProvider, routing.activeModel || AUTO_FREE_MODEL_ID, cachedModels)}`, 'reading', 0.44);
+
       const result = await streamChatCompletion({
         messages: compressed.messages,
         systemPrompt,
@@ -424,14 +597,18 @@ export default function CommandCanvasScreen() {
           if (event.type === 'token') {
             if (!receivedFirstToken) {
               receivedFirstToken = true;
-              setStatusState('building');
-              setStatusLabel('Streaming');
+              appendLog('Streaming patch & explanation', 'patching', 0.72);
             }
             setStreamingText((prev) => prev + event.delta);
             scrollToEndIfSticky(false);
           } else if (event.type === 'status') {
-            setStatusState('thinking');
-            setStatusLabel(event.status === 'fallback' ? 'Switching' : 'Retrying');
+            appendLog(
+              event.status === 'fallback'
+                ? 'Switching to fallback free model'
+                : 'Retrying request',
+              'reading',
+              0.5,
+            );
           }
         },
       });
@@ -462,20 +639,55 @@ export default function CommandCanvasScreen() {
       }
 
       if (result.aborted) {
-        setStatusState('idle');
-        setStatusLabel('Stopped');
+        setLiveRun((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'cancelled',
+                progress: 0,
+                subtitle: 'Stopped by user',
+                logs: [...prev.logs.slice(-15), 'Run cancelled'],
+              }
+            : prev,
+        );
       } else {
         void haptics.success();
-        setStatusState('idle');
-        setStatusLabel('Ready');
+        const shortLatency = formatLatency(result.latencyMs);
+        setLiveRun((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'review_ready',
+                activeStage: 'checks',
+                progress: 1,
+                subtitle: 'Ready for review',
+                stageNotes: {
+                  ...prev.stageNotes,
+                  checks: shortLatency
+                    ? `Passed in ${shortLatency} · ready for review`
+                    : 'Checks passed · ready for review',
+                },
+                logs: [...prev.logs.slice(-15), 'Checks complete · ready for approval'],
+              }
+            : prev,
+        );
       }
       scrollToEndIfSticky(true);
     } catch (error) {
       const msg =
         error instanceof Error ? error.message : 'Request failed. Please try again.';
       setErrorBanner(msg);
-      setStatusState('error');
-      setStatusLabel('Error');
+      setLiveRun((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: 'failed',
+              progress: 0,
+              subtitle: 'Run failed',
+              logs: [...prev.logs.slice(-15), msg],
+            }
+          : prev,
+      );
       void haptics.warning();
     } finally {
       abortRef.current = null;
@@ -486,17 +698,13 @@ export default function CommandCanvasScreen() {
 
   const handleSend = async (overridePrompt?: string) => {
     const trimmed = (overridePrompt ?? promptText).trim();
-    if (!trimmed || streaming) {
-      return;
-    }
+    if (!trimmed || streaming) return;
 
     if (!approvedSpec && detectUiBuildPrompt(trimmed)) {
       const draftSpec = createDefaultDesignSpec(trimmed);
       setProposedSpec(draftSpec);
       setPendingSpecPrompt(trimmed);
       setPromptText('');
-      setStatusState('thinking');
-      setStatusLabel('Review');
       void haptics.selection();
       return;
     }
@@ -506,9 +714,7 @@ export default function CommandCanvasScreen() {
   };
 
   const handleApproveSpec = async () => {
-    if (!proposedSpec || !pendingSpecPrompt) {
-      return;
-    }
+    if (!proposedSpec || !pendingSpecPrompt) return;
     const nextSpec = approveDesignSpec(proposedSpec);
     const prompt = pendingSpecPrompt;
     setApprovedSpec(nextSpec);
@@ -518,9 +724,7 @@ export default function CommandCanvasScreen() {
   };
 
   const handleSkipSpec = async () => {
-    if (!proposedSpec || !pendingSpecPrompt) {
-      return;
-    }
+    if (!proposedSpec || !pendingSpecPrompt) return;
     const skipped = skipDesignSpec(proposedSpec);
     const prompt = pendingSpecPrompt;
     setApprovedSpec(skipped);
@@ -535,8 +739,6 @@ export default function CommandCanvasScreen() {
     }
     setProposedSpec(null);
     setPendingSpecPrompt(null);
-    setStatusState('idle');
-    setStatusLabel('Ready');
     void haptics.selection();
   };
 
@@ -548,8 +750,6 @@ export default function CommandCanvasScreen() {
       if (ckpt && ckpt.status === 'waiting_approval') {
         await checkpointsRepo.updateCheckpointStatus(ckpt.id, 'running');
       }
-      setStatusState('idle');
-      setStatusLabel(`Approved`);
       await loadPendingApprovalForThread(approval.threadId);
     } catch (error) {
       setErrorBanner(
@@ -572,8 +772,6 @@ export default function CommandCanvasScreen() {
       if (ckpt && ckpt.status === 'waiting_approval') {
         await checkpointsRepo.updateCheckpointStatus(ckpt.id, 'completed');
       }
-      setStatusState('idle');
-      setStatusLabel('Rejected');
       await loadPendingApprovalForThread(approval.threadId);
     } catch (error) {
       setErrorBanner(
@@ -584,45 +782,66 @@ export default function CommandCanvasScreen() {
     }
   };
 
+  const handleQuickPill = (prompt: string) => {
+    void haptics.selection();
+    setPromptText(prompt);
+    requestAnimationFrame(() => {
+      composerInputRef.current?.focus();
+    });
+  };
+
+  if (showWelcome) {
+    return (
+      <WelcomeConnectView
+        onComplete={() => {
+          setWelcomeDismissed(true);
+          setTabBarHidden(false);
+          void refreshConfigAndKey();
+        }}
+      />
+    );
+  }
+
   const modelPillLabel = getModelShortLabel(
     routing.activeProvider,
     routing.activeModel || AUTO_FREE_MODEL_ID,
     cachedModels,
   );
-  const visibleMessages = messages.filter((m) => m.role !== 'system');
-  const indicatorDotColor =
-    statusState === 'error'
-      ? colors.statusError
-      : statusState === 'idle'
-        ? hasActiveKey
-          ? colors.statusSuccess
-          : colors.statusWarning
-        : colors.accent;
+  const repoPillLabel = deriveRepoShortLabel(project);
+  const repoDotColor = streaming
+    ? colors.accent
+    : hasActiveKey
+      ? colors.statusSuccess
+      : colors.statusWarning;
 
   return (
     <KeyboardAvoidingView
-      style={[styles.screen, { paddingTop: insets.top }]}
+      style={[styles.screen, { paddingTop: Math.max(insets.top, spacing.sm) }]}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <View style={styles.header}>
-        <Pressable
-          onPress={() => {
-            if (threads.length > 0) {
+      <View style={styles.container}>
+        {/* Top Bar: Repo/Branch Pill + Auto Free Model Pill */}
+        <View style={styles.header}>
+          <Pressable
+            onPress={() => {
               void haptics.selection();
               setThreadSheetOpen(true);
-            }
-          }}
-          accessibilityRole="button"
-          accessibilityLabel="Callisto chats"
-          style={({ pressed }) => [styles.brandButton, pressed && styles.pressed]}
-        >
-          <Text style={styles.wordmark}>Callisto</Text>
-          {threads.length > 1 ? (
-            <ChevronDown size={14} strokeWidth={2} color={colors.textMuted} />
-          ) : null}
-        </Pressable>
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`Workspace ${repoPillLabel}`}
+            style={({ pressed }) => [
+              styles.headerPill,
+              styles.repoPill,
+              innerEdgeHighlight,
+              pressed && styles.pressed,
+            ]}
+          >
+            <BreathingStatusDot color={repoDotColor} />
+            <Text style={styles.headerPillText} numberOfLines={1}>
+              {repoPillLabel}
+            </Text>
+          </Pressable>
 
-        <View style={styles.headerRight}>
           <Pressable
             onPress={() => {
               void haptics.selection();
@@ -630,68 +849,90 @@ export default function CommandCanvasScreen() {
             }}
             accessibilityRole="button"
             accessibilityLabel={`Model: ${modelPillLabel}`}
-            style={({ pressed }) => [styles.modelPill, pressed && styles.pressed]}
-          >
-            <LivingIndicator
-              state={statusState}
-              tintColor={indicatorDotColor}
-            />
-            <Text style={styles.modelPillText} numberOfLines={1}>
-              {modelPillLabel}
-            </Text>
-            <ChevronDown size={12} strokeWidth={2} color={colors.textMuted} />
-          </Pressable>
-
-          <Pressable
-            onPress={() => {
-              void handleNewThread();
-            }}
-            disabled={streaming}
-            accessibilityRole="button"
-            accessibilityLabel="New chat"
             style={({ pressed }) => [
-              styles.newChatBtn,
-              streaming && styles.disabledBtn,
+              styles.headerPill,
+              innerEdgeHighlight,
               pressed && styles.pressed,
             ]}
           >
-            <Plus size={18} strokeWidth={1.9} color={colors.textPrimary} />
+            <Text style={styles.headerPillText} numberOfLines={1}>
+              {modelPillLabel}
+            </Text>
+            <ChevronDown size={13} strokeWidth={1.7} color={colors.textSecondary} />
           </Pressable>
         </View>
-      </View>
 
-      {errorBanner ? (
-        <View style={styles.errorWrap}>
-          <View style={styles.errorBanner}>
-            <Text style={styles.errorBannerText} numberOfLines={3}>
-              {errorBanner}
-            </Text>
+        {errorBanner ? (
+          <View style={styles.errorWrap}>
+            <View style={styles.errorBanner}>
+              <Text style={styles.errorBannerText} numberOfLines={3}>
+                {errorBanner}
+              </Text>
+              <Pressable
+                onPress={() => setErrorBanner(null)}
+                hitSlop={8}
+                accessibilityLabel="Dismiss error"
+              >
+                <X size={14} strokeWidth={2} color={colors.statusError} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Active / Latest Run pill when a run exists */}
+        {liveRun && (visibleMessages.length > 0 || streaming) ? (
+          <View style={styles.runChipWrap}>
             <Pressable
-              onPress={() => setErrorBanner(null)}
-              hitSlop={8}
-              accessibilityLabel="Dismiss error"
+              onPress={() => {
+                void haptics.selection();
+                setLiveRunOpen(true);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Open Live Run status"
+              style={({ pressed }) => [
+                styles.runChip,
+                innerEdgeHighlight,
+                pressed && styles.pressed,
+              ]}
             >
-              <X size={14} strokeWidth={2} color={colors.statusError} />
+              <Activity size={13} strokeWidth={1.8} color={colors.textPrimary} />
+              <Text style={styles.runChipLabel}>
+                {liveRun.status === 'running'
+                  ? 'Live Run · Running'
+                  : liveRun.status === 'review_ready'
+                    ? 'Live Run · Review ready'
+                    : liveRun.status === 'failed'
+                      ? 'Live Run · Failed'
+                      : 'Live Run · Stopped'}
+              </Text>
             </Pressable>
           </View>
-        </View>
-      ) : null}
+        ) : null}
 
-      <ScrollView
-        ref={scrollRef}
-        style={styles.feed}
-        contentContainerStyle={[
-          styles.feedContent,
-          visibleMessages.length === 0 && !streaming && styles.feedContentEmpty,
-        ]}
-        keyboardShouldPersistTaps="handled"
-        onScroll={handleScroll}
-        scrollEventThrottle={32}
-        showsVerticalScrollIndicator={false}
-      >
+        {/* Living Command Canvas OR Message Feed */}
         {visibleMessages.length === 0 && !streaming ? (
-          <View style={styles.emptyState}>
-            <Text style={styles.emptyGreeting}>What are we building?</Text>
+          <View style={styles.emptyMain}>
+            <WaveMeshCanvas height={144} />
+
+            <Text style={styles.emptyHeadline}>What are we building?</Text>
+
+            <View style={styles.quickPillRow}>
+              {QUICK_PILLS.map((pill) => (
+                <Pressable
+                  key={pill.label}
+                  onPress={() => handleQuickPill(pill.prompt)}
+                  accessibilityRole="button"
+                  accessibilityLabel={pill.label}
+                  style={({ pressed }) => [
+                    styles.quickPill,
+                    innerEdgeHighlight,
+                    pressed && styles.quickPillPressed,
+                  ]}
+                >
+                  <Text style={styles.quickPillText}>{pill.label}</Text>
+                </Pressable>
+              ))}
+            </View>
 
             {!hasActiveKey ? (
               <Pressable
@@ -700,211 +941,226 @@ export default function CommandCanvasScreen() {
                   router.navigate('/control');
                 }}
                 accessibilityRole="button"
-                accessibilityLabel="Add API key to start"
-                style={({ pressed }) => [
-                  styles.addKeyPill,
-                  pressed && styles.pressed,
-                ]}
+                accessibilityLabel="Connect OpenRouter key"
+                style={({ pressed }) => [styles.connectHintBtn, pressed && styles.pressed]}
               >
-                <Text style={styles.addKeyPillText}>Add API key to start →</Text>
+                <Text style={styles.connectHintText}>Add key in Control →</Text>
               </Pressable>
             ) : null}
+          </View>
+        ) : (
+          <ScrollView
+            ref={scrollRef}
+            style={styles.feed}
+            contentContainerStyle={styles.feedContent}
+            keyboardShouldPersistTaps="handled"
+            onScroll={handleScroll}
+            scrollEventThrottle={32}
+            showsVerticalScrollIndicator={false}
+          >
+            {visibleMessages.map((msg) => {
+              const isUser = msg.role === 'user';
+              const telemetryParts = [
+                msg.model
+                  ? getModelShortLabel(routing.activeProvider, msg.model, cachedModels)
+                  : null,
+                formatLatency(msg.latencyMs),
+                formatTokens(msg.inputTokens, msg.outputTokens),
+                formatCost(msg.estCostUsd),
+              ].filter((part): part is string => Boolean(part));
 
-            <View style={styles.starterRow}>
-              {STARTER_CHIPS.map((prompt) => (
-                <Pressable
-                  key={prompt}
-                  onPress={() => {
-                    if (!hasActiveKey) {
-                      setPromptText(prompt);
-                      void haptics.selection();
-                      return;
-                    }
-                    void handleSend(prompt);
-                  }}
-                  style={({ pressed }) => [
-                    styles.starterChip,
-                    pressed && styles.pressed,
+              return (
+                <View
+                  key={msg.id}
+                  style={[
+                    styles.messageWrap,
+                    isUser ? styles.userWrap : styles.assistantWrap,
                   ]}
                 >
-                  <Text style={styles.starterChipText}>{prompt}</Text>
-                </Pressable>
-              ))}
-            </View>
-          </View>
-        ) : null}
+                  <View
+                    style={[
+                      styles.bubble,
+                      isUser ? [styles.userBubble, innerEdgeHighlight] : styles.assistantBubble,
+                    ]}
+                  >
+                    <Text
+                      selectable
+                      style={isUser ? typography.body : styles.assistantText}
+                    >
+                      {msg.content}
+                    </Text>
+                  </View>
 
-        {visibleMessages.map((msg) => {
-          const isUser = msg.role === 'user';
-          const telemetryParts = [
-            msg.model ? getModelShortLabel(routing.activeProvider, msg.model, cachedModels) : null,
-            formatLatency(msg.latencyMs),
-            formatTokens(msg.inputTokens, msg.outputTokens),
-            formatCost(msg.estCostUsd),
-          ].filter((part): part is string => Boolean(part));
+                  {!isUser && telemetryParts.length > 0 ? (
+                    <Text style={styles.telemetry} numberOfLines={1}>
+                      {telemetryParts.join(' · ')}
+                    </Text>
+                  ) : null}
+                </View>
+              );
+            })}
 
-          return (
-            <View
-              key={msg.id}
-              style={[
-                styles.messageWrap,
-                isUser ? styles.userWrap : styles.assistantWrap,
-              ]}
+            {streaming ? (
+              <View style={[styles.messageWrap, styles.assistantWrap]}>
+                <View style={[styles.bubble, styles.assistantBubble, styles.streamingBubble]}>
+                  {streamingText ? (
+                    <Text selectable style={styles.assistantText}>
+                      {streamingText}
+                    </Text>
+                  ) : (
+                    <View style={styles.thinkingRow}>
+                      <BreathingStatusDot color={colors.accent} />
+                      <Text style={typography.bodySecondary}>Thinking...</Text>
+                    </View>
+                  )}
+                </View>
+              </View>
+            ) : null}
+          </ScrollView>
+        )}
+
+        {/* Design Spec Gate */}
+        {proposedSpec ? (
+          <View style={styles.specGateWrap}>
+            <SurfaceCard
+              elevated
+              active
+              collapsible
+              defaultExpanded
+              padding={spacing.md}
+              toggleAccessibilityLabel="Toggle design plan"
+              header={
+                <View style={styles.specHeader}>
+                  <Text style={typography.heading}>Quick design plan</Text>
+                  <Text style={typography.caption} numberOfLines={1}>
+                    {proposedSpec.title}
+                  </Text>
+                </View>
+              }
             >
-              <View
-                style={[
-                  styles.bubble,
-                  isUser ? styles.userBubble : styles.assistantBubble,
-                ]}
-              >
-                <Text
-                  selectable
-                  style={isUser ? typography.body : styles.assistantText}
-                >
-                  {msg.content}
-                </Text>
+              <View style={styles.specBody}>
+                <View style={styles.specField}>
+                  <Text style={styles.specLabel}>Direction</Text>
+                  <TextInput
+                    value={proposedSpec.aestheticDirection}
+                    onChangeText={(text) =>
+                      setProposedSpec((prev) =>
+                        prev ? updateDesignSpec(prev, { aestheticDirection: text }) : prev,
+                      )
+                    }
+                    multiline
+                    style={styles.specInput}
+                  />
+                </View>
+
+                <View style={styles.specActions}>
+                  <SpringButton
+                    label="Build"
+                    variant="primary"
+                    size="sm"
+                    pill
+                    onPress={() => {
+                      void handleApproveSpec();
+                    }}
+                  />
+                  <SpringButton
+                    label="Skip"
+                    variant="secondary"
+                    size="sm"
+                    pill
+                    onPress={() => {
+                      void handleSkipSpec();
+                    }}
+                  />
+                  <SpringButton
+                    label="Cancel"
+                    variant="ghost"
+                    size="sm"
+                    pill
+                    onPress={handleCancelSpec}
+                  />
+                </View>
               </View>
-
-              {!isUser && telemetryParts.length > 0 ? (
-                <Text style={styles.telemetry} numberOfLines={1}>
-                  {telemetryParts.join(' · ')}
-                </Text>
-              ) : null}
-            </View>
-          );
-        })}
-
-        {streaming ? (
-          <View style={[styles.messageWrap, styles.assistantWrap]}>
-            <View style={[styles.bubble, styles.assistantBubble, styles.streamingBubble]}>
-              {streamingText ? (
-                <Text selectable style={styles.assistantText}>
-                  {streamingText}
-                </Text>
-              ) : (
-                <LivingIndicator state={statusState} label={statusLabel} />
-              )}
-            </View>
+            </SurfaceCard>
           </View>
         ) : null}
-      </ScrollView>
 
-      {proposedSpec ? (
-        <View style={styles.specGateWrap}>
-          <SurfaceCard
-            elevated
-            active
-            collapsible
-            defaultExpanded
-            padding={spacing.md}
-            toggleAccessibilityLabel="Toggle design plan"
-            header={
-              <View style={styles.specHeader}>
-                <Text style={typography.heading}>Quick design plan</Text>
-                <Text style={typography.caption} numberOfLines={1}>
-                  {proposedSpec.title}
-                </Text>
-              </View>
-            }
+        {/* Thumb-Friendly Docked Pill Composer */}
+        <View
+          style={[
+            styles.composerDock,
+            { paddingBottom: keyboardVisible ? spacing.sm : spacing.md },
+          ]}
+        >
+          <View
+            style={[
+              styles.composerPill,
+              innerEdgeHighlight,
+              composerFocused && styles.composerFocused,
+            ]}
           >
-            <View style={styles.specBody}>
-              <View style={styles.specField}>
-                <Text style={styles.specLabel}>Direction</Text>
-                <TextInput
-                  value={proposedSpec.aestheticDirection}
-                  onChangeText={(text) =>
-                    setProposedSpec((prev) =>
-                      prev ? updateDesignSpec(prev, { aestheticDirection: text }) : prev,
-                    )
-                  }
-                  multiline
-                  style={styles.specInput}
-                />
-              </View>
+            <TextInput
+              ref={composerInputRef}
+              value={promptText}
+              onChangeText={setPromptText}
+              onFocus={() => setComposerFocused(true)}
+              onBlur={() => setComposerFocused(false)}
+              onSubmitEditing={() => {
+                if (canSend) void handleSend();
+              }}
+              placeholder="Ask Callisto to code or patch..."
+              placeholderTextColor={colors.textSecondary}
+              returnKeyType="send"
+              maxLength={16000}
+              editable={!streaming}
+              style={styles.composerInput}
+            />
 
-              <View style={styles.specActions}>
-                <SpringButton
-                  label="Build"
-                  variant="primary"
-                  size="sm"
-                  onPress={() => {
-                    void handleApproveSpec();
-                  }}
-                />
-                <SpringButton
-                  label="Skip"
-                  variant="secondary"
-                  size="sm"
-                  onPress={() => {
-                    void handleSkipSpec();
-                  }}
-                />
-                <SpringButton
-                  label="Cancel"
-                  variant="ghost"
-                  size="sm"
-                  onPress={handleCancelSpec}
-                />
-              </View>
-            </View>
-          </SurfaceCard>
-        </View>
-      ) : null}
-
-      <View
-        style={[
-          styles.composerDock,
-          { paddingBottom: keyboardVisible ? spacing.sm : spacing.md },
-        ]}
-      >
-        <View style={styles.composer}>
-          <TextInput
-            value={promptText}
-            onChangeText={setPromptText}
-            placeholder="Message Callisto..."
-            placeholderTextColor={colors.textMuted}
-            multiline
-            maxLength={16000}
-            editable={!streaming}
-            textAlignVertical="center"
-            style={styles.composerInput}
-          />
-          {streaming ? (
-            <Pressable
-              onPress={handleStop}
-              accessibilityRole="button"
-              accessibilityLabel="Stop response"
-              style={({ pressed }) => [
-                styles.stopButton,
-                pressed && styles.pressed,
-              ]}
-            >
-              <Square size={14} strokeWidth={2.2} color={colors.statusError} />
-            </Pressable>
-          ) : (
             <Pressable
               onPress={() => {
-                void handleSend();
+                void haptics.selection();
+                router.navigate('/workspace');
               }}
-              disabled={!promptText.trim()}
               accessibilityRole="button"
-              accessibilityLabel="Send message"
-              style={({ pressed }) => [
-                styles.sendButton,
-                !promptText.trim() && styles.sendButtonDisabled,
-                pressed && Boolean(promptText.trim()) && styles.pressed,
-              ]}
+              accessibilityLabel="Attach repo context"
+              style={({ pressed }) => [styles.attachBtn, pressed && styles.pressed]}
             >
-              <ArrowUp
-                size={18}
-                strokeWidth={2.2}
-                color={promptText.trim() ? colors.accentInk : colors.textMuted}
-              />
+              <PaperclipIcon color={colors.textSecondary} />
             </Pressable>
-          )}
+
+            {streaming ? (
+              <Pressable
+                onPress={handleStop}
+                accessibilityRole="button"
+                accessibilityLabel="Stop response"
+                style={({ pressed }) => [styles.stopButton, pressed && styles.pressed]}
+              >
+                <Square size={12} strokeWidth={2.2} color={colors.statusError} />
+              </Pressable>
+            ) : (
+              <Animated.View style={sendPulseStyle}>
+                <Pressable
+                  onPress={() => {
+                    void handleSend();
+                  }}
+                  disabled={!canSend}
+                  accessibilityRole="button"
+                  accessibilityLabel="Dispatch prompt"
+                  style={({ pressed }) => [
+                    styles.sendButton,
+                    !canSend && styles.sendButtonMuted,
+                    pressed && canSend && styles.pressed,
+                  ]}
+                >
+                  <DispatchArrowIcon color={colors.accentInk} />
+                </Pressable>
+              </Animated.View>
+            )}
+          </View>
         </View>
       </View>
 
+      {/* Model Picker Sheet (Live OpenRouter free discovery preserved) */}
       <ModelPickerSheet
         visible={modelPickerOpen}
         activeProvider={routing.activeProvider}
@@ -915,6 +1171,27 @@ export default function CommandCanvasScreen() {
         }}
       />
 
+      {/* Live Run Stage & Log Modal */}
+      <LiveRunModal
+        visible={liveRunOpen}
+        run={liveRun}
+        onClose={() => setLiveRunOpen(false)}
+        onCancelRun={handleStop}
+        onRetry={() => {
+          setLiveRunOpen(false);
+          if (lastPromptRef.current) {
+            void executeSend(lastPromptRef.current, approvedSpec);
+          }
+        }}
+        onApprovePatch={() => {
+          setLiveRunOpen(false);
+          if (liveRun?.status === 'review_ready') {
+            router.navigate('/workspace');
+          }
+        }}
+      />
+
+      {/* Threads / Chats Sheet */}
       <Modal
         visible={threadSheetOpen}
         transparent
@@ -930,16 +1207,18 @@ export default function CommandCanvasScreen() {
           <View
             style={[
               styles.threadSheet,
+              innerEdgeHighlight,
               { paddingBottom: Math.max(insets.bottom, spacing.lg) },
             ]}
           >
             <View style={styles.grabber} />
             <View style={styles.threadSheetHeader}>
-              <Text style={typography.heading}>Chats</Text>
+              <Text style={typography.titleMd}>Chats</Text>
               <SpringButton
                 label="New"
                 size="sm"
                 variant="primary"
+                pill
                 icon={<Plus size={14} strokeWidth={2} color={colors.accentInk} />}
                 onPress={() => {
                   void handleNewThread();
@@ -1005,77 +1284,55 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bg,
   },
+  container: {
+    flex: 1,
+    width: '100%',
+    maxWidth: 448,
+    alignSelf: 'center',
+  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.md,
-    paddingBottom: spacing.sm,
     gap: spacing.sm,
-    borderBottomWidth: layout.borderWidth,
-    borderBottomColor: 'rgba(255, 255, 255, 0.05)',
+    paddingHorizontal: spacing.page,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.md,
   },
-  brandButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: spacing.xs,
-  },
-  wordmark: {
-    fontSize: 20,
-    lineHeight: 24,
-    fontWeight: '600',
-    letterSpacing: -0.5,
-    color: colors.textPrimary,
-    includeFontPadding: false,
-  },
-  headerRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs + 2,
-    flexShrink: 1,
-  },
-  modelPill: {
+  headerPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    height: 36,
-    maxWidth: 185,
-    paddingHorizontal: spacing.md - 2,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
     borderRadius: radii.full,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
     backgroundColor: colors.surface,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    flexShrink: 0,
   },
-  modelPillText: {
-    ...typography.caption,
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '500',
+  repoPill: {
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  headerPillText: {
+    ...typography.labelSm,
     color: colors.textPrimary,
     flexShrink: 1,
     includeFontPadding: false,
   },
-  newChatBtn: {
-    width: 36,
-    height: 36,
+  statusDot: {
+    width: 6,
+    height: 6,
     borderRadius: radii.full,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.surface,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.border,
-  },
-  disabledBtn: {
-    opacity: 0.45,
+    flexShrink: 0,
   },
   pressed: {
     opacity: 0.72,
   },
   errorWrap: {
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.sm,
+    paddingHorizontal: spacing.page,
+    paddingBottom: spacing.xs,
   },
   errorBanner: {
     flexDirection: 'row',
@@ -1084,7 +1341,7 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     borderRadius: radii.md,
     borderWidth: layout.borderWidth,
-    borderColor: 'rgba(248, 113, 113, 0.3)',
+    borderColor: 'rgba(255, 84, 73, 0.30)',
     backgroundColor: colors.statusErrorSubtle,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
@@ -1094,68 +1351,82 @@ const styles = StyleSheet.create({
     color: colors.statusError,
     flex: 1,
   },
+  runChipWrap: {
+    paddingHorizontal: spacing.page,
+    paddingBottom: spacing.xs,
+  },
+  runChip: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.innerHighlight,
+  },
+  runChipLabel: {
+    ...typography.labelSm,
+    color: colors.textPrimary,
+  },
+  emptyMain: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    paddingTop: spacing.xl,
+    paddingHorizontal: spacing.page,
+    paddingBottom: spacing.lg,
+    gap: spacing.lg,
+  },
+  emptyHeadline: {
+    ...typography.headline,
+    textAlign: 'center',
+  },
+  quickPillRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.sm,
+  },
+  quickPill: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.innerHighlight,
+    minHeight: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  quickPillPressed: {
+    backgroundColor: colors.surfaceElevated,
+    transform: [{ scale: 0.97 }],
+  },
+  quickPillText: {
+    ...typography.label,
+    color: colors.textPrimary,
+    includeFontPadding: false,
+  },
+  connectHintBtn: {
+    paddingVertical: spacing.xs,
+    paddingHorizontal: spacing.md,
+  },
+  connectHintText: {
+    ...typography.labelSm,
+    color: colors.textSecondary,
+  },
   feed: {
     flex: 1,
   },
   feedContent: {
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.lg,
+    paddingHorizontal: spacing.page,
+    paddingTop: spacing.sm,
     paddingBottom: spacing.lg,
     gap: spacing.md,
     flexGrow: 1,
-  },
-  feedContentEmpty: {
-    justifyContent: 'center',
-  },
-  emptyState: {
-    alignItems: 'center',
-    gap: spacing.lg,
-    paddingHorizontal: spacing.sm,
-    paddingBottom: spacing.xxxl,
-  },
-  emptyGreeting: {
-    fontSize: 26,
-    lineHeight: 32,
-    fontWeight: '600',
-    letterSpacing: -0.6,
-    color: colors.textPrimary,
-    textAlign: 'center',
-  },
-  addKeyPill: {
-    paddingHorizontal: spacing.md + 2,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.full,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
-    backgroundColor: colors.surface,
-  },
-  addKeyPillText: {
-    ...typography.label,
-    fontSize: 13,
-    color: colors.textPrimary,
-    includeFontPadding: false,
-  },
-  starterRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-    gap: spacing.sm,
-  },
-  starterChip: {
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm + 1,
-    borderRadius: radii.full,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
-  },
-  starterChipText: {
-    ...typography.caption,
-    fontSize: 13,
-    lineHeight: 17,
-    color: colors.textSecondary,
-    fontWeight: '500',
-    includeFontPadding: false,
   },
   messageWrap: {
     gap: spacing.xs,
@@ -1173,9 +1444,9 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
   },
   userBubble: {
-    maxWidth: '85%',
+    maxWidth: '86%',
     backgroundColor: colors.surfaceElevated,
-    borderColor: colors.borderStrong,
+    borderColor: colors.innerHighlight,
   },
   assistantBubble: {
     backgroundColor: colors.surface,
@@ -1188,36 +1459,52 @@ const styles = StyleSheet.create({
     ...typography.body,
     color: colors.textPrimary,
   },
+  thinkingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
   telemetry: {
     ...typography.meta,
     color: colors.textMuted,
     paddingHorizontal: spacing.xs,
   },
   composerDock: {
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.xs + 2,
+    paddingHorizontal: spacing.page,
+    paddingTop: spacing.xs,
     backgroundColor: colors.bg,
   },
-  composer: {
+  composerPill: {
     flexDirection: 'row',
-    alignItems: 'flex-end',
+    alignItems: 'center',
     gap: spacing.sm,
-    borderRadius: 26,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
-    backgroundColor: colors.surface,
+    paddingVertical: 8,
+    paddingRight: 8,
     paddingLeft: spacing.lg,
-    paddingRight: 6,
-    paddingVertical: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.innerHighlight,
+  },
+  composerFocused: {
+    borderColor: 'rgba(255, 255, 255, 0.28)',
   },
   composerInput: {
-    ...typography.body,
+    ...typography.bodySecondary,
     color: colors.textPrimary,
     flex: 1,
-    minHeight: 38,
-    maxHeight: 120,
-    paddingTop: Platform.OS === 'ios' ? 8 : 6,
-    paddingBottom: Platform.OS === 'ios' ? 8 : 6,
+    minWidth: 0,
+    minHeight: 36,
+    paddingVertical: 0,
+    ...noFocusOutline,
+  },
+  attachBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
   },
   sendButton: {
     width: 40,
@@ -1226,9 +1513,10 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  sendButtonDisabled: {
-    backgroundColor: colors.surfaceElevated,
+  sendButtonMuted: {
+    opacity: 0.9,
   },
   stopButton: {
     width: 40,
@@ -1236,13 +1524,14 @@ const styles = StyleSheet.create({
     borderRadius: radii.full,
     backgroundColor: colors.statusErrorSubtle,
     borderWidth: layout.borderWidth,
-    borderColor: 'rgba(248, 113, 113, 0.35)',
+    borderColor: 'rgba(255, 84, 73, 0.40)',
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   specGateWrap: {
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.xs,
+    paddingHorizontal: spacing.page,
+    paddingBottom: spacing.xs,
   },
   specHeader: {
     gap: 2,
@@ -1268,6 +1557,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     minHeight: 52,
+    ...noFocusOutline,
   },
   specActions: {
     flexDirection: 'row',
@@ -1277,19 +1567,22 @@ const styles = StyleSheet.create({
   modalBackdrop: {
     flex: 1,
     justifyContent: 'flex-end',
-    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
   },
   modalDismiss: {
     flex: 1,
   },
   threadSheet: {
+    width: '100%',
+    maxWidth: 448,
+    alignSelf: 'center',
     maxHeight: '60%',
-    backgroundColor: '#111114',
-    borderTopLeftRadius: radii.xl + 4,
-    borderTopRightRadius: radii.xl + 4,
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: radii.xl,
+    borderTopRightRadius: radii.xl,
     borderTopWidth: layout.borderWidth,
     borderColor: colors.borderStrong,
-    paddingHorizontal: spacing.lg,
+    paddingHorizontal: spacing.page,
     paddingTop: spacing.sm,
     gap: spacing.md,
   },
@@ -1316,7 +1609,7 @@ const styles = StyleSheet.create({
     minHeight: layout.minTouchTarget,
     paddingHorizontal: spacing.md,
     borderRadius: radii.md,
-    backgroundColor: colors.surface,
+    backgroundColor: colors.bg,
   },
   threadRowActive: {
     backgroundColor: colors.surfaceElevated,

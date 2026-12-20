@@ -1,6 +1,29 @@
+import { Platform } from 'react-native';
 import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 
 import { DB_NAME, MIGRATIONS } from './schema';
+
+export type TransactionExecutor = Pick<SQLiteDatabase, 'execAsync' | 'runAsync'>;
+
+/**
+ * Runs a write transaction using `withExclusiveTransactionAsync` on native
+ * platforms and `withTransactionAsync` on web (where exclusive transactions
+ * are unsupported by expo-sqlite).
+ */
+export async function runTransaction(
+  db: SQLiteDatabase,
+  task: (txn: TransactionExecutor) => Promise<void>,
+): Promise<void> {
+  if (Platform.OS === 'web') {
+    await db.withTransactionAsync(async () => {
+      await task(db);
+    });
+    return;
+  }
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    await task(txn);
+  });
+}
 
 let dbInstance: SQLiteDatabase | null = null;
 let initPromise: Promise<SQLiteDatabase> | null = null;
@@ -17,7 +40,9 @@ export function createLocalId(prefix: string): string {
 }
 
 async function runMigrations(db: SQLiteDatabase): Promise<void> {
-  await db.execAsync('PRAGMA journal_mode = WAL;');
+  if (Platform.OS !== 'web') {
+    await db.execAsync('PRAGMA journal_mode = WAL;');
+  }
   await db.execAsync('PRAGMA foreign_keys = ON;');
 
   const row = await db.getFirstAsync<UserVersionRow>('PRAGMA user_version;');
@@ -27,7 +52,7 @@ async function runMigrations(db: SQLiteDatabase): Promise<void> {
     if (migration.version <= currentVersion) {
       continue;
     }
-    await db.withExclusiveTransactionAsync(async (txn) => {
+    await runTransaction(db, async (txn) => {
       await txn.execAsync(migration.sql);
       await txn.execAsync(`PRAGMA user_version = ${migration.version};`);
     });

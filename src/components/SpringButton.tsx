@@ -23,7 +23,7 @@ import {
   springConfig,
   type HapticKind,
 } from '@/motion';
-import { colors, layout, radii, spacing, typography } from '@/theme';
+import { colors, innerEdgeHighlight, layout, radii, spacing, typography } from '@/theme';
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
@@ -42,6 +42,7 @@ export interface SpringButtonProps {
   disabled?: boolean;
   loading?: boolean;
   fullWidth?: boolean;
+  pill?: boolean;
   accessibilityLabel?: string;
   style?: StyleProp<ViewStyle>;
   labelStyle?: StyleProp<TextStyle>;
@@ -65,6 +66,7 @@ export function SpringButton({
   disabled = false,
   loading = false,
   fullWidth = false,
+  pill = false,
   accessibilityLabel,
   style,
   labelStyle,
@@ -107,12 +109,13 @@ export function SpringButton({
       : variant === 'secondary'
         ? {
             backgroundColor: colors.surfaceElevated,
-            borderColor: colors.borderStrong,
+            borderColor: colors.innerHighlight,
+            ...innerEdgeHighlight,
           }
         : variant === 'danger'
           ? {
               backgroundColor: colors.statusErrorSubtle,
-              borderColor: 'rgba(248, 113, 113, 0.28)',
+              borderColor: 'rgba(255, 84, 73, 0.30)',
             }
           : {
               backgroundColor: 'transparent',
@@ -141,7 +144,7 @@ export function SpringButton({
         {
           minHeight: sizeToken.minHeight,
           paddingHorizontal: sizeToken.paddingHorizontal,
-          borderRadius: sizeToken.radius,
+          borderRadius: pill ? radii.full : sizeToken.radius,
         },
         variantContainer,
         fullWidth && styles.fullWidth,

@@ -63,11 +63,11 @@ function inferPalette(prompt: string): DesignPaletteToken[] {
     ];
   }
   return [
-    { name: 'canvas', hex: '#0B0B0D' },
-    { name: 'surface', hex: '#121215' },
-    { name: 'elevated', hex: '#1A1A1F' },
-    { name: 'ink', hex: '#F4F4F5' },
-    { name: 'accent', hex: '#E4E4E7' },
+    { name: 'canvas', hex: '#060608' },
+    { name: 'surface', hex: '#0E0E12' },
+    { name: 'elevated', hex: '#16161B' },
+    { name: 'ink', hex: '#FFFFFF' },
+    { name: 'accent', hex: '#FFFFFF' },
   ];
 }
 

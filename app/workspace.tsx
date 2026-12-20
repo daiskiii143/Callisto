@@ -21,6 +21,7 @@ import {
 
 import { ExpandablePill, SpringButton, SurfaceCard } from '@/components';
 import {
+  commitFilesAtomic,
   getLatestWorkflowRun,
   getRepoTree,
   listUserRepos,
@@ -34,31 +35,56 @@ import {
 } from '@/cloud';
 import { LivingIndicator, haptics, type LivingIndicatorState } from '@/motion';
 import { getSecret, projectsRepo, type ProjectRecord } from '@/storage';
-import { colors, layout, radii, spacing, typography } from '@/theme';
+import {
+  colors,
+  innerEdgeHighlight,
+  layout,
+  noFocusOutline,
+  radii,
+  spacing,
+  typography,
+} from '@/theme';
 
 const MAX_VISIBLE_FILES = 80;
+
+function formatRepoHeading(project: ProjectRecord | null): string {
+  if (!project?.repoFullName) {
+    return 'Connect a repository';
+  }
+  const formatted = project.repoFullName.replace('/', ' / ');
+  return `${formatted} · ${project.defaultBranch || 'main'}`;
+}
+
+function extractPreviewHost(url: string | null): string {
+  if (!url) return 'No preview URL';
+  try {
+    return new URL(url).host;
+  } catch {
+    return url.replace(/^https?:\/\//i, '').split('/')[0] ?? url;
+  }
+}
 
 function mapCiIndicator(run: CiWorkflowRun | null): {
   state: LivingIndicatorState;
   label: string;
 } {
   if (!run) {
-    return { state: 'idle', label: 'No CI runs' };
+    return { state: 'idle', label: 'Synced' };
   }
   if (run.status === 'queued' || run.status === 'in_progress') {
-    return { state: 'building', label: `CI ${run.status.replace('_', ' ')}` };
+    return { state: 'building', label: 'Checking' };
   }
   if (run.conclusion === 'success') {
-    return { state: 'idle', label: 'CI passed' };
+    return { state: 'idle', label: 'Synced' };
   }
-  return { state: 'error', label: `CI ${run.conclusion ?? 'failed'}` };
+  return { state: 'error', label: 'Check failed' };
 }
 
 export default function WorkspaceScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
 
-  const [hasPat, setHasPat] = useState<boolean>(false);
+  const [hasPat, setHasPat] = useState(false);
   const [project, setProject] = useState<ProjectRecord | null>(null);
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -74,8 +100,11 @@ export default function WorkspaceScreen() {
   const [ciRun, setCiRun] = useState<CiWorkflowRun | null>(null);
   const [checkingCi, setCheckingCi] = useState(false);
 
-  const [stagedPatches] = useState<StagedPatch[]>([]);
+  const [stagedPatches, setStagedPatches] = useState<StagedPatch[]>([]);
+  const [expandedDiffPath, setExpandedDiffPath] = useState<string | null>(null);
+  const [committing, setCommitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const loadRepoData = useCallback(async (proj: ProjectRecord) => {
     const parsed = proj.repoFullName ? parseRepoFullName(proj.repoFullName) : null;
@@ -110,7 +139,7 @@ export default function WorkspaceScreen() {
   const refreshState = useCallback(async () => {
     try {
       const [pat, proj] = await Promise.all([
-        getSecret('github_pat'),
+        getSecret('github_pat').catch(() => null),
         projectsRepo.getOrCreateDefaultProject(),
       ]);
       setHasPat(Boolean(pat));
@@ -154,9 +183,7 @@ export default function WorkspaceScreen() {
   };
 
   const handleConnectRepo = async (repo: GitHubRepoSummary) => {
-    if (!project) {
-      return;
-    }
+    if (!project) return;
     setErrorMsg(null);
     setPickerOpen(false);
     setSelectedFile(null);
@@ -178,13 +205,9 @@ export default function WorkspaceScreen() {
   };
 
   const handleReadFile = async (entry: GitHubTreeEntry) => {
-    if (!project?.repoFullName) {
-      return;
-    }
+    if (!project?.repoFullName) return;
     const parsed = parseRepoFullName(project.repoFullName);
-    if (!parsed) {
-      return;
-    }
+    if (!parsed) return;
     setLoadingFilePath(entry.path);
     setErrorMsg(null);
     void haptics.selection();
@@ -207,13 +230,9 @@ export default function WorkspaceScreen() {
   };
 
   const handleRefreshCi = async () => {
-    if (!project?.repoFullName) {
-      return;
-    }
+    if (!project?.repoFullName) return;
     const parsed = parseRepoFullName(project.repoFullName);
-    if (!parsed) {
-      return;
-    }
+    if (!parsed) return;
     setCheckingCi(true);
     void haptics.light();
     try {
@@ -232,9 +251,63 @@ export default function WorkspaceScreen() {
     }
   };
 
+  const handleCommitAndOpenPreview = async () => {
+    setErrorMsg(null);
+    setStatusNote(null);
+
+    if (stagedPatches.length > 0 && hasPat && project?.repoFullName) {
+      const parsed = parseRepoFullName(project.repoFullName);
+      if (!parsed) {
+        setErrorMsg('Invalid repository name.');
+        return;
+      }
+      setCommitting(true);
+      try {
+        await commitFilesAtomic(
+          parsed.owner,
+          parsed.repo,
+          project.defaultBranch,
+          `chore(callisto): apply ${stagedPatches.length} patch(es)`,
+          stagedPatches.map((p) => ({
+            path: p.path,
+            action: p.action,
+            content: p.action === 'delete' ? undefined : (p.afterContent ?? ''),
+          })),
+        );
+        setStagedPatches([]);
+        setStatusNote('Committed cleanly to GitHub.');
+        void haptics.success();
+      } catch (error) {
+        setErrorMsg(
+          error instanceof Error ? error.message : 'Commit failed.',
+        );
+        void haptics.warning();
+        setCommitting(false);
+        return;
+      } finally {
+        setCommitting(false);
+      }
+    } else {
+      void haptics.light();
+    }
+
+    router.navigate('/preview');
+  };
+
   const ciIndicator = checkingCi
-    ? { state: 'building' as LivingIndicatorState, label: 'Checking CI' }
-    : mapCiIndicator(ciRun);
+    ? { state: 'building' as LivingIndicatorState, label: 'Checking' }
+    : hasPat && project?.repoFullName
+      ? mapCiIndicator(ciRun)
+      : { state: 'idle' as LivingIndicatorState, label: 'Local' };
+
+  const statusColor =
+    ciIndicator.state === 'error'
+      ? colors.statusError
+      : ciIndicator.state === 'building'
+        ? colors.textPrimary
+        : hasPat && project?.repoFullName
+          ? colors.statusSuccess
+          : colors.textSecondary;
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const filteredFiles = normalizedQuery
@@ -242,295 +315,383 @@ export default function WorkspaceScreen() {
     : treeEntries;
   const visibleFiles = filteredFiles.slice(0, MAX_VISIBLE_FILES);
 
+  const previewHost = extractPreviewHost(project?.previewUrl ?? null);
+  const previewSummary =
+    stagedPatches.length > 0
+      ? `${stagedPatches.length} patched ${stagedPatches.length === 1 ? 'file' : 'files'} verified and ready to ship.`
+      : project?.previewUrl
+        ? 'No staged diffs pending. Open your live deployment preview.'
+        : 'Open Preview to inspect or link a live deployment URL.';
+
   return (
-    <View style={[styles.screen, { paddingTop: insets.top }]}>
+    <View style={[styles.screen, { paddingTop: Math.max(insets.top, spacing.sm) }]}>
       <ScrollView
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.header}>
-          <Text style={typography.display}>Files</Text>
-          <LivingIndicator state={ciIndicator.state} label={ciIndicator.label} />
-        </View>
+        <View style={styles.inner}>
+          {/* Header: Connected GitHub Repo + Status Pill */}
+          <View style={styles.header}>
+            <Text style={styles.repoTitle} numberOfLines={1}>
+              {formatRepoHeading(project)}
+            </Text>
 
-        {!hasPat ? (
-          <SurfaceCard elevated padding={spacing.md}>
-            <View style={styles.emptyBlock}>
-              <FolderGit2 size={22} strokeWidth={1.6} color={colors.textMuted} />
-              <Text style={typography.heading}>Connect GitHub</Text>
-              <Text style={[typography.bodySecondary, styles.centerText]}>
-                Add a GitHub token in Control to browse your repos.
+            <View style={[styles.syncPill, innerEdgeHighlight]}>
+              <View style={[styles.syncDot, { backgroundColor: statusColor }]} />
+              <Text style={[styles.syncText, { color: statusColor }]}>
+                {ciIndicator.label}
               </Text>
-              <SpringButton
-                label="Add token"
-                variant="primary"
-                size="sm"
-                iconPosition="right"
-                icon={<ArrowUpRight size={14} strokeWidth={1.75} color={colors.accentInk} />}
-                onPress={() => router.navigate('/control')}
-              />
             </View>
-          </SurfaceCard>
-        ) : (
-          <>
-            <ExpandablePill
-              label={project?.repoFullName ?? 'No repository selected'}
-              status={ciIndicator.state}
-              meta={project?.repoFullName ? project.defaultBranch : 'Pick'}
-              expanded={pickerOpen}
-              onToggle={(next) => {
-                setPickerOpen(next);
-                if (next && repos.length === 0) {
-                  void handleLoadRepos();
-                }
-              }}
-            >
-              <View style={styles.repoPicker}>
-                <SpringButton
-                  label={loadingRepos ? 'Loading repos...' : 'Refresh repo list'}
-                  variant="secondary"
-                  size="sm"
-                  loading={loadingRepos}
-                  onPress={() => {
-                    void handleLoadRepos();
-                  }}
-                />
-                {repos.map((repo) => (
-                  <Pressable
-                    key={repo.id}
-                    onPress={() => {
-                      void handleConnectRepo(repo);
-                    }}
-                    style={({ pressed }) => [
-                      styles.repoRow,
-                      project?.repoFullName === repo.fullName && styles.repoRowActive,
-                      pressed && styles.pressed,
-                    ]}
-                  >
-                    <View style={styles.repoRowCopy}>
-                      <Text style={typography.label} numberOfLines={1}>
-                        {repo.fullName}
-                      </Text>
-                      <Text style={typography.meta}>
-                        {`${repo.defaultBranch}${repo.isPrivate ? ' · private' : ''}`}
-                      </Text>
-                    </View>
-                    <GitBranch size={14} strokeWidth={1.75} color={colors.textMuted} />
-                  </Pressable>
-                ))}
-              </View>
-            </ExpandablePill>
+          </View>
 
-            {project?.repoFullName ? (
-              <View style={styles.actionBar}>
-                <SpringButton
-                  label="Refresh tree"
-                  variant="secondary"
-                  size="sm"
-                  loading={loadingTree}
-                  icon={<RefreshCw size={13} strokeWidth={1.75} color={colors.textPrimary} />}
-                  onPress={() => {
-                    void loadRepoData(project);
-                  }}
-                />
-                <SpringButton
-                  label="Check CI"
-                  variant="ghost"
-                  size="sm"
-                  loading={checkingCi}
-                  onPress={() => {
-                    void handleRefreshCi();
-                  }}
-                />
-              </View>
-            ) : null}
+          {errorMsg ? (
+            <View style={styles.errorBanner}>
+              <Text style={styles.errorText}>{errorMsg}</Text>
+            </View>
+          ) : null}
 
-            {errorMsg ? (
-              <View style={styles.errorBanner}>
-                <Text style={styles.errorText}>{errorMsg}</Text>
-              </View>
-            ) : null}
+          {statusNote ? (
+            <View style={styles.statusBanner}>
+              <Text style={styles.statusBannerText}>{statusNote}</Text>
+            </View>
+          ) : null}
 
-            {project?.repoFullName ? (
-              <SurfaceCard
-                collapsible
-                defaultExpanded
-                padding={spacing.md}
-                toggleAccessibilityLabel="Toggle repository file tree"
-                header={
-                  <View style={styles.cardHeaderInline}>
-                    <Text style={typography.heading}>File tree</Text>
-                    <Text style={typography.meta}>{`${filteredFiles.length} files`}</Text>
-                  </View>
-                }
-              >
-                <View style={styles.searchWrap}>
-                  <Search size={14} strokeWidth={1.75} color={colors.textMuted} />
-                  <TextInput
-                    value={searchQuery}
-                    onChangeText={setSearchQuery}
-                    placeholder="Filter files..."
-                    placeholderTextColor={colors.textMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    style={styles.searchInput}
-                  />
-                  {searchQuery ? (
-                    <Pressable
-                      onPress={() => setSearchQuery('')}
-                      accessibilityLabel="Clear filter"
-                      hitSlop={8}
-                    >
-                      <X size={14} strokeWidth={1.75} color={colors.textMuted} />
-                    </Pressable>
-                  ) : null}
-                </View>
+          {/* Changed Files Card (Minimal Hairline Strips) */}
+          <View style={[styles.card, innerEdgeHighlight]}>
+            <View style={styles.cardHeaderRow}>
+              <Text style={typography.heading}>Changed Files</Text>
+              <Text style={styles.countMeta}>
+                {`${stagedPatches.length} ${stagedPatches.length === 1 ? 'file' : 'files'}`}
+              </Text>
+            </View>
 
-                {visibleFiles.length === 0 ? (
-                  <Text style={styles.emptyListHint}>
-                    {loadingTree ? 'Loading tree...' : 'No matching files.'}
-                  </Text>
-                ) : (
-                  <View style={styles.fileList}>
-                    {visibleFiles.map((entry, idx) => {
-                      const isReading = loadingFilePath === entry.path;
-                      const isOpen = selectedFile?.path === entry.path;
-                      return (
-                        <Pressable
-                          key={entry.path}
-                          onPress={() => {
-                            void handleReadFile(entry);
-                          }}
-                          style={({ pressed }) => [
-                            styles.fileRow,
-                            idx < visibleFiles.length - 1 && styles.rowBorder,
-                            isOpen && styles.fileRowActive,
-                            pressed && styles.pressed,
-                          ]}
-                        >
-                          <FileCode2
-                            size={14}
-                            strokeWidth={1.75}
-                            color={isOpen ? colors.textPrimary : colors.textMuted}
-                          />
-                          <Text
-                            style={[
-                              styles.filePath,
-                              isOpen && { color: colors.textPrimary },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {entry.path}
-                          </Text>
-                          {isReading ? (
-                            <LivingIndicator state="thinking" />
-                          ) : null}
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                )}
-
-                {filteredFiles.length > MAX_VISIBLE_FILES ? (
-                  <Text style={styles.overflowHint}>
-                    {`Showing first ${MAX_VISIBLE_FILES} of ${filteredFiles.length} files. Use filter to narrow.`}
-                  </Text>
-                ) : null}
-              </SurfaceCard>
-            ) : null}
-
-            {selectedFile ? (
-              <SurfaceCard
-                elevated
-                collapsible
-                defaultExpanded
-                toggleAccessibilityLabel="Toggle file preview"
-                header={
-                  <View style={styles.cardHeaderInline}>
-                    <Text style={styles.viewerPath} numberOfLines={1}>
-                      {selectedFile.path}
-                    </Text>
-                    <Pressable
-                      onPress={() => setSelectedFile(null)}
-                      accessibilityLabel="Close file viewer"
-                      hitSlop={8}
-                    >
-                      <X size={15} strokeWidth={1.75} color={colors.textMuted} />
-                    </Pressable>
-                  </View>
-                }
-              >
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  style={styles.codeBox}
-                >
-                  <Text selectable style={styles.codeText}>
-                    {selectedFile.content || '(empty file)'}
-                  </Text>
-                </ScrollView>
-              </SurfaceCard>
-            ) : null}
-
-            <SurfaceCard
-              collapsible
-              padding={spacing.md}
-              defaultExpanded={stagedPatches.length > 0}
-              toggleAccessibilityLabel="Toggle staged changes"
-              header={
-                <View style={styles.cardHeaderInline}>
-                  <Text style={typography.heading}>Changes</Text>
-                  <Text style={typography.meta}>{`${stagedPatches.length} staged`}</Text>
-                </View>
-              }
-            >
-              {stagedPatches.length === 0 ? (
-                <Text style={typography.caption}>
-                  No staged changes yet.
+            {stagedPatches.length === 0 ? (
+              <View style={styles.emptyFilesRow}>
+                <Text style={styles.emptyFilesText}>
+                  No staged patches yet. Browse repository files below or run a patch from Canvas.
                 </Text>
-              ) : (
-                <View style={styles.diffStack}>
-                  {stagedPatches.map((staged) => (
-                    <View key={staged.path} style={styles.diffFileBlock}>
-                      <View style={styles.diffFileHeader}>
-                        <Text style={styles.viewerPath} numberOfLines={1}>
+              </View>
+            ) : (
+              <View style={styles.divideList}>
+                {stagedPatches.map((staged, idx) => {
+                  const isOpen = expandedDiffPath === staged.path;
+                  return (
+                    <View
+                      key={staged.path}
+                      style={idx > 0 ? styles.hairlineTop : undefined}
+                    >
+                      <Pressable
+                        onPress={() => {
+                          void haptics.selection();
+                          setExpandedDiffPath(isOpen ? null : staged.path);
+                        }}
+                        style={({ pressed }) => [styles.changeRow, pressed && styles.pressed]}
+                      >
+                        <Text style={styles.changePath} numberOfLines={1}>
                           {staged.path}
                         </Text>
+                        <Text style={styles.diffCounts}>
+                          <Text style={styles.diffAddText}>{`+${staged.diff.additions}`}</Text>
+                          <Text style={styles.diffDelText}>{` / -${staged.diff.deletions}`}</Text>
+                        </Text>
+                      </Pressable>
+
+                      {isOpen ? (
+                        <ScrollView
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          style={styles.inlineDiffBox}
+                        >
+                          <View style={styles.diffLinesWrap}>
+                            {staged.diff.lines.map((line, i) => (
+                              <Text
+                                key={`${staged.path}_${i}`}
+                                style={[
+                                  styles.diffLine,
+                                  line.type === 'add' && styles.diffAdd,
+                                  line.type === 'remove' && styles.diffRemove,
+                                  line.type === 'hunk' && styles.diffHunk,
+                                ]}
+                              >
+                                {line.type === 'add'
+                                  ? `+ ${line.text}`
+                                  : line.type === 'remove'
+                                    ? `- ${line.text}`
+                                    : line.type === 'hunk'
+                                      ? line.text
+                                      : `  ${line.text}`}
+                              </Text>
+                            ))}
+                          </View>
+                        </ScrollView>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+
+          {/* Compact Unified Live Preview Card + Single Primary CTA */}
+          <View style={[styles.previewCard, innerEdgeHighlight]}>
+            <View style={styles.previewCardTop}>
+              <View style={styles.previewMeta}>
+                <View style={styles.previewHostRow}>
+                  <View style={styles.previewHostDot} />
+                  <Text style={styles.previewHostText} numberOfLines={1}>
+                    {previewHost}
+                  </Text>
+                </View>
+                <Text style={styles.previewSummary}>{previewSummary}</Text>
+              </View>
+
+              {/* Miniature Phone Preview */}
+              <View style={styles.miniPhone} accessibilityElementsHidden>
+                <View style={styles.miniNotch} />
+                <View style={styles.miniCenter}>
+                  <View style={styles.miniOrbitRing}>
+                    <View style={styles.miniOrbitCore} />
+                  </View>
+                  <View style={styles.miniLine} />
+                </View>
+                <View style={styles.miniBar} />
+              </View>
+            </View>
+
+            <SpringButton
+              label="Commit & Open Preview"
+              variant="primary"
+              size="lg"
+              pill
+              fullWidth
+              loading={committing}
+              onPress={() => {
+                void handleCommitAndOpenPreview();
+              }}
+            />
+          </View>
+
+          {/* Preserved v0.2.0 GitHub Repo Controls */}
+          {!hasPat ? (
+            <SurfaceCard padding={spacing.lg}>
+              <View style={styles.connectCard}>
+                <FolderGit2 size={20} strokeWidth={1.6} color={colors.textSecondary} />
+                <View style={styles.connectCopy}>
+                  <Text style={typography.heading}>Connect GitHub</Text>
+                  <Text style={typography.bodySecondary}>
+                    Add a GitHub token in Control to browse repos and push patches.
+                  </Text>
+                </View>
+                <SpringButton
+                  label="Open Control"
+                  variant="secondary"
+                  size="sm"
+                  pill
+                  iconPosition="right"
+                  icon={<ArrowUpRight size={13} strokeWidth={1.8} color={colors.textPrimary} />}
+                  onPress={() => router.navigate('/control')}
+                />
+              </View>
+            </SurfaceCard>
+          ) : (
+            <View style={styles.repoSection}>
+              <ExpandablePill
+                label={project?.repoFullName ?? 'Select repository'}
+                status={ciIndicator.state}
+                meta={project?.repoFullName ? project.defaultBranch : 'Pick'}
+                expanded={pickerOpen}
+                onToggle={(next) => {
+                  setPickerOpen(next);
+                  if (next && repos.length === 0) {
+                    void handleLoadRepos();
+                  }
+                }}
+              >
+                <View style={styles.repoPicker}>
+                  <SpringButton
+                    label={loadingRepos ? 'Loading repos...' : 'Refresh repo list'}
+                    variant="secondary"
+                    size="sm"
+                    pill
+                    loading={loadingRepos}
+                    onPress={() => {
+                      void handleLoadRepos();
+                    }}
+                  />
+                  {repos.map((repo) => (
+                    <Pressable
+                      key={repo.id}
+                      onPress={() => {
+                        void handleConnectRepo(repo);
+                      }}
+                      style={({ pressed }) => [
+                        styles.repoRow,
+                        project?.repoFullName === repo.fullName && styles.repoRowActive,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <View style={styles.repoRowCopy}>
+                        <Text style={typography.label} numberOfLines={1}>
+                          {repo.fullName}
+                        </Text>
                         <Text style={typography.meta}>
-                          {`+${staged.diff.additions} -${staged.diff.deletions}`}
+                          {`${repo.defaultBranch}${repo.isPrivate ? ' · private' : ''}`}
                         </Text>
                       </View>
-                      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                        <View style={styles.diffLinesWrap}>
-                          {staged.diff.lines.map((line, i) => (
-                            <Text
-                              key={`${staged.path}_${i}`}
-                              style={[
-                                styles.diffLine,
-                                line.type === 'add' && styles.diffAdd,
-                                line.type === 'remove' && styles.diffRemove,
-                                line.type === 'hunk' && styles.diffHunk,
-                              ]}
-                            >
-                              {line.type === 'add'
-                                ? `+ ${line.text}`
-                                : line.type === 'remove'
-                                  ? `- ${line.text}`
-                                  : line.type === 'hunk'
-                                    ? line.text
-                                    : `  ${line.text}`}
-                            </Text>
-                          ))}
-                        </View>
-                      </ScrollView>
-                    </View>
+                      <GitBranch size={14} strokeWidth={1.75} color={colors.textSecondary} />
+                    </Pressable>
                   ))}
                 </View>
-              )}
-            </SurfaceCard>
-          </>
-        )}
+              </ExpandablePill>
+
+              {project?.repoFullName ? (
+                <View style={styles.actionBar}>
+                  <SpringButton
+                    label="Refresh tree"
+                    variant="secondary"
+                    size="sm"
+                    pill
+                    loading={loadingTree}
+                    icon={<RefreshCw size={13} strokeWidth={1.75} color={colors.textPrimary} />}
+                    onPress={() => {
+                      void loadRepoData(project);
+                    }}
+                  />
+                  <SpringButton
+                    label="Check CI"
+                    variant="ghost"
+                    size="sm"
+                    pill
+                    loading={checkingCi}
+                    onPress={() => {
+                      void handleRefreshCi();
+                    }}
+                  />
+                </View>
+              ) : null}
+
+              {project?.repoFullName ? (
+                <SurfaceCard
+                  collapsible
+                  defaultExpanded={false}
+                  padding={spacing.md}
+                  toggleAccessibilityLabel="Toggle repository file tree"
+                  header={
+                    <View style={styles.cardHeaderInline}>
+                      <Text style={typography.heading}>File Tree</Text>
+                      <Text style={styles.countMeta}>{`${filteredFiles.length} files`}</Text>
+                    </View>
+                  }
+                >
+                  <View style={styles.searchWrap}>
+                    <Search size={14} strokeWidth={1.75} color={colors.textMuted} />
+                    <TextInput
+                      value={searchQuery}
+                      onChangeText={setSearchQuery}
+                      placeholder="Filter files..."
+                      placeholderTextColor={colors.textMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={styles.searchInput}
+                    />
+                    {searchQuery ? (
+                      <Pressable
+                        onPress={() => setSearchQuery('')}
+                        accessibilityLabel="Clear filter"
+                        hitSlop={8}
+                      >
+                        <X size={14} strokeWidth={1.75} color={colors.textMuted} />
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  {visibleFiles.length === 0 ? (
+                    <Text style={styles.emptyListHint}>
+                      {loadingTree ? 'Loading tree...' : 'No matching files.'}
+                    </Text>
+                  ) : (
+                    <View>
+                      {visibleFiles.map((entry, idx) => {
+                        const isReading = loadingFilePath === entry.path;
+                        const isOpen = selectedFile?.path === entry.path;
+                        return (
+                          <Pressable
+                            key={entry.path}
+                            onPress={() => {
+                              void handleReadFile(entry);
+                            }}
+                            style={({ pressed }) => [
+                              styles.fileRow,
+                              idx < visibleFiles.length - 1 && styles.rowBorder,
+                              isOpen && styles.fileRowActive,
+                              pressed && styles.pressed,
+                            ]}
+                          >
+                            <FileCode2
+                              size={14}
+                              strokeWidth={1.75}
+                              color={isOpen ? colors.textPrimary : colors.textSecondary}
+                            />
+                            <Text
+                              style={[
+                                styles.filePath,
+                                isOpen && { color: colors.textPrimary },
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {entry.path}
+                            </Text>
+                            {isReading ? <LivingIndicator state="thinking" /> : null}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  )}
+
+                  {filteredFiles.length > MAX_VISIBLE_FILES ? (
+                    <Text style={styles.overflowHint}>
+                      {`Showing first ${MAX_VISIBLE_FILES} of ${filteredFiles.length} files. Use filter to narrow.`}
+                    </Text>
+                  ) : null}
+                </SurfaceCard>
+              ) : null}
+
+              {selectedFile ? (
+                <SurfaceCard
+                  elevated
+                  collapsible
+                  defaultExpanded
+                  toggleAccessibilityLabel="Toggle file preview"
+                  header={
+                    <View style={styles.cardHeaderInline}>
+                      <Text style={styles.viewerPath} numberOfLines={1}>
+                        {selectedFile.path}
+                      </Text>
+                      <Pressable
+                        onPress={() => setSelectedFile(null)}
+                        accessibilityLabel="Close file viewer"
+                        hitSlop={8}
+                      >
+                        <X size={15} strokeWidth={1.75} color={colors.textSecondary} />
+                      </Pressable>
+                    </View>
+                  }
+                >
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    style={styles.codeBox}
+                  >
+                    <Text selectable style={styles.codeText}>
+                      {selectedFile.content || '(empty file)'}
+                    </Text>
+                  </ScrollView>
+                </SurfaceCard>
+              ) : null}
+            </View>
+          )}
+        </View>
       </ScrollView>
     </View>
   );
@@ -542,25 +703,267 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
   },
   content: {
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.lg,
+    paddingHorizontal: spacing.page,
+    paddingTop: spacing.xl,
     paddingBottom: spacing.xxxl,
+  },
+  inner: {
+    width: '100%',
+    maxWidth: 448,
+    alignSelf: 'center',
     gap: spacing.md,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: spacing.md,
+    gap: spacing.sm,
+    paddingBottom: spacing.xs,
   },
-  emptyBlock: {
+  repoTitle: {
+    ...typography.heading,
+    flex: 1,
+    minWidth: 0,
+  },
+  syncPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radii.full,
+    backgroundColor: colors.surface,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    flexShrink: 0,
+  },
+  syncDot: {
+    width: 6,
+    height: 6,
+    borderRadius: radii.full,
+  },
+  syncText: {
+    ...typography.labelSm,
+    includeFontPadding: false,
+  },
+  errorBanner: {
+    borderRadius: radii.md,
+    borderWidth: layout.borderWidth,
+    borderColor: 'rgba(255, 84, 73, 0.32)',
+    backgroundColor: colors.statusErrorSubtle,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  errorText: {
+    ...typography.caption,
+    color: colors.statusError,
+  },
+  statusBanner: {
+    borderRadius: radii.md,
+    borderWidth: layout.borderWidth,
+    borderColor: 'rgba(16, 185, 129, 0.32)',
+    backgroundColor: colors.statusSuccessSubtle,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  statusBannerText: {
+    ...typography.caption,
+    color: colors.statusSuccess,
+  },
+  card: {
+    backgroundColor: colors.surface,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    borderRadius: radii.xl,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    gap: spacing.xs,
+  },
+  cardHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingBottom: spacing.xs,
+  },
+  countMeta: {
+    ...typography.labelSm,
+    color: colors.textSecondary,
+    fontVariant: ['tabular-nums'],
+  },
+  emptyFilesRow: {
+    paddingVertical: spacing.sm,
+    borderTopWidth: layout.borderWidth,
+    borderTopColor: colors.border,
+  },
+  emptyFilesText: {
+    ...typography.bodySecondary,
+    color: colors.textSecondary,
+  },
+  divideList: {
+    gap: 0,
+  },
+  hairlineTop: {
+    borderTopWidth: layout.borderWidth,
+    borderTopColor: colors.border,
+  },
+  changeRow: {
+    minHeight: 40,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  changePath: {
+    ...typography.codeSmall,
+    color: colors.textPrimary,
+    flex: 1,
+    minWidth: 0,
+  },
+  diffCounts: {
+    ...typography.labelSm,
+    fontVariant: ['tabular-nums'],
+    flexShrink: 0,
+  },
+  diffAddText: {
+    color: colors.textPrimary,
+  },
+  diffDelText: {
+    color: colors.textSecondary,
+  },
+  inlineDiffBox: {
+    borderRadius: radii.sm,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+    marginBottom: spacing.sm,
+  },
+  diffLinesWrap: {
+    paddingVertical: spacing.xs,
+    minWidth: '100%',
+  },
+  diffLine: {
+    ...typography.codeSmall,
+    fontSize: 11,
+    lineHeight: 16,
+    paddingHorizontal: spacing.sm,
+    color: colors.textSecondary,
+  },
+  diffAdd: {
+    color: colors.statusSuccess,
+    backgroundColor: colors.statusSuccessSubtle,
+  },
+  diffRemove: {
+    color: colors.statusError,
+    backgroundColor: colors.statusErrorSubtle,
+  },
+  diffHunk: {
+    color: colors.textMuted,
+    paddingVertical: 2,
+  },
+  previewCard: {
+    backgroundColor: colors.surface,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    borderRadius: radii.xl,
+    padding: spacing.lg,
+    gap: spacing.lg,
+  },
+  previewCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.lg,
+  },
+  previewMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: spacing.xs,
+  },
+  previewHostRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  previewHostDot: {
+    width: 6,
+    height: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
+    flexShrink: 0,
+  },
+  previewHostText: {
+    ...typography.labelSm,
+    color: colors.textPrimary,
+    flexShrink: 1,
+  },
+  previewSummary: {
+    ...typography.bodySecondary,
+    color: colors.textSecondary,
+  },
+  miniPhone: {
+    width: 56,
+    height: 96,
+    borderRadius: radii.md,
+    backgroundColor: colors.bg,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.innerHighlight,
+    padding: 6,
+    justifyContent: 'space-between',
+    flexShrink: 0,
+  },
+  miniNotch: {
+    width: 16,
+    height: 4,
+    borderRadius: radii.full,
+    backgroundColor: 'rgba(255, 255, 255, 0.20)',
+    alignSelf: 'center',
+  },
+  miniCenter: {
+    alignItems: 'center',
+    gap: 4,
+  },
+  miniOrbitRing: {
+    width: 20,
+    height: 20,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.15)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  miniOrbitCore: {
+    width: 6,
+    height: 6,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
+  },
+  miniLine: {
+    width: 28,
+    height: 4,
+    borderRadius: radii.full,
+    backgroundColor: colors.textSecondary,
+  },
+  miniBar: {
+    width: '100%',
+    height: 8,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
+  },
+  connectCard: {
+    flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
-    paddingVertical: spacing.lg,
   },
-  centerText: {
-    textAlign: 'center',
-    maxWidth: 300,
+  connectCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  repoSection: {
+    gap: spacing.md,
+    paddingTop: spacing.xs,
   },
   repoPicker: {
     gap: spacing.sm,
@@ -583,25 +986,10 @@ const styles = StyleSheet.create({
     minWidth: 0,
     gap: 1,
   },
-  pressed: {
-    opacity: 0.72,
-  },
   actionBar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-  },
-  errorBanner: {
-    borderRadius: radii.md,
-    borderWidth: layout.borderWidth,
-    borderColor: 'rgba(248, 113, 113, 0.32)',
-    backgroundColor: colors.statusErrorSubtle,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-  },
-  errorText: {
-    ...typography.caption,
-    color: colors.statusError,
   },
   cardHeaderInline: {
     flexDirection: 'row',
@@ -614,7 +1002,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.sm,
     minHeight: 40,
-    borderRadius: radii.md,
+    borderRadius: radii.full,
     borderWidth: layout.borderWidth,
     borderColor: colors.borderStrong,
     backgroundColor: colors.bg,
@@ -626,14 +1014,12 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     flex: 1,
     paddingVertical: spacing.xs,
+    ...noFocusOutline,
   },
   emptyListHint: {
     ...typography.caption,
     color: colors.textMuted,
     paddingVertical: spacing.sm,
-  },
-  fileList: {
-    gap: 0,
   },
   fileRow: {
     flexDirection: 'row',
@@ -674,51 +1060,9 @@ const styles = StyleSheet.create({
   },
   codeText: {
     ...typography.codeSmall,
-    fontSize: 12,
-    lineHeight: 18,
     color: colors.textPrimary,
   },
-  diffStack: {
-    gap: spacing.md,
-  },
-  diffFileBlock: {
-    borderRadius: radii.md,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.border,
-    backgroundColor: colors.bg,
-    overflow: 'hidden',
-  },
-  diffFileHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderBottomWidth: layout.borderWidth,
-    borderBottomColor: colors.border,
-    gap: spacing.sm,
-  },
-  diffLinesWrap: {
-    paddingVertical: spacing.xs,
-    minWidth: '100%',
-  },
-  diffLine: {
-    ...typography.codeSmall,
-    fontSize: 11,
-    lineHeight: 16,
-    paddingHorizontal: spacing.sm,
-    color: colors.textSecondary,
-  },
-  diffAdd: {
-    color: colors.statusSuccess,
-    backgroundColor: colors.statusSuccessSubtle,
-  },
-  diffRemove: {
-    color: colors.statusError,
-    backgroundColor: colors.statusErrorSubtle,
-  },
-  diffHunk: {
-    color: colors.textMuted,
-    paddingVertical: 2,
+  pressed: {
+    opacity: 0.72,
   },
 });

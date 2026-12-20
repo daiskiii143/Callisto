@@ -15,13 +15,7 @@ import Animated, {
   withSpring,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import {
-  FolderGit2,
-  SlidersHorizontal,
-  Smartphone,
-  Terminal,
-  type LucideIcon,
-} from 'lucide-react-native';
+import Svg, { Circle, Path, Rect } from 'react-native-svg';
 
 import { haptics, springConfig } from '@/motion';
 import { colors, layout, radii, spacing, typography } from '@/theme';
@@ -31,14 +25,13 @@ export type CallistoRouteKey = 'index' | 'workspace' | 'preview' | 'control';
 interface NavTabMeta {
   key: CallistoRouteKey;
   label: string;
-  Icon: LucideIcon;
 }
 
 export const CALLISTO_TABS: readonly NavTabMeta[] = [
-  { key: 'index', label: 'Canvas', Icon: Terminal },
-  { key: 'workspace', label: 'Files', Icon: FolderGit2 },
-  { key: 'preview', label: 'Preview', Icon: Smartphone },
-  { key: 'control', label: 'Control', Icon: SlidersHorizontal },
+  { key: 'index', label: 'Canvas' },
+  { key: 'workspace', label: 'Files' },
+  { key: 'preview', label: 'Preview' },
+  { key: 'control', label: 'Control' },
 ] as const;
 
 export interface BottomNavBarProps {
@@ -46,7 +39,44 @@ export interface BottomNavBarProps {
   onSelect: (route: CallistoRouteKey) => void;
 }
 
-const INDICATOR_INSET_X = 6;
+function TabIcon({ route, color }: { route: CallistoRouteKey; color: string }) {
+  if (route === 'index') {
+    return (
+      <Svg width={17} height={17} viewBox="0 0 16 16" fill="none">
+        <Rect x={2.5} y={2.5} width={11} height={11} rx={3} stroke={color} strokeWidth={1.5} />
+        <Path d="M5.5 8H10.5" stroke={color} strokeWidth={1.5} strokeLinecap="round" />
+      </Svg>
+    );
+  }
+  if (route === 'workspace') {
+    return (
+      <Svg width={17} height={17} viewBox="0 0 16 16" fill="none">
+        <Path
+          d="M3 4.5C3 3.67 3.67 3 4.5 3H6.8L8 4.25H11.5C12.33 4.25 13 4.92 13 5.75V11.5C13 12.33 12.33 13 11.5 13H4.5C3.67 13 3 12.33 3 11.5V4.5Z"
+          stroke={color}
+          strokeWidth={1.4}
+        />
+      </Svg>
+    );
+  }
+  if (route === 'preview') {
+    return (
+      <Svg width={17} height={17} viewBox="0 0 16 16" fill="none">
+        <Rect x={4.5} y={2} width={7} height={12} rx={1.75} stroke={color} strokeWidth={1.4} />
+        <Circle cx={8} cy={11.5} r={0.7} fill={color} />
+      </Svg>
+    );
+  }
+  return (
+    <Svg width={17} height={17} viewBox="0 0 16 16" fill="none">
+      <Path d="M3 5H13M3 11H13" stroke={color} strokeWidth={1.5} strokeLinecap="round" />
+      <Circle cx={6} cy={5} r={1.5} fill={color} />
+      <Circle cx={10} cy={11} r={1.5} fill={color} />
+    </Svg>
+  );
+}
+
+const INDICATOR_WIDTH = 20;
 
 export function BottomNavBar({ activeRoute, onSelect }: BottomNavBarProps) {
   const insets = useSafeAreaInsets();
@@ -85,7 +115,7 @@ export function BottomNavBar({ activeRoute, onSelect }: BottomNavBarProps) {
     if (tabWidth <= 0) {
       return;
     }
-    const target = activeIndex * tabWidth;
+    const target = activeIndex * tabWidth + (tabWidth - INDICATOR_WIDTH) / 2;
     indicatorX.value = reducedMotion
       ? target
       : withSpring(target, springConfig.snappy);
@@ -106,7 +136,7 @@ export function BottomNavBar({ activeRoute, onSelect }: BottomNavBarProps) {
     return null;
   }
 
-  const bottomPadding = Math.max(insets.bottom, spacing.xs);
+  const bottomPadding = Math.max(insets.bottom, spacing.sm);
 
   return (
     <View
@@ -115,22 +145,9 @@ export function BottomNavBar({ activeRoute, onSelect }: BottomNavBarProps) {
       accessibilityLabel="Primary navigation"
     >
       <View style={styles.track} onLayout={handleLayout}>
-        {tabWidth > 0 ? (
-          <Animated.View
-            pointerEvents="none"
-            style={[
-              styles.activeIndicatorWrap,
-              { width: tabWidth },
-              indicatorStyle,
-            ]}
-          >
-            <View style={styles.activeIndicator} />
-          </Animated.View>
-        ) : null}
-
         {CALLISTO_TABS.map((tab) => {
           const isSelected = tab.key === activeRoute;
-          const iconColor = isSelected ? colors.textPrimary : colors.textMuted;
+          const color = isSelected ? colors.textPrimary : colors.textSecondary;
           return (
             <Pressable
               key={tab.key}
@@ -148,24 +165,27 @@ export function BottomNavBar({ activeRoute, onSelect }: BottomNavBarProps) {
                 pressed && !isSelected && styles.tabPressed,
               ]}
             >
-              <tab.Icon
-                size={18}
-                strokeWidth={isSelected ? 2 : 1.65}
-                color={iconColor}
-              />
+              <TabIcon route={tab.key} color={color} />
               <Text
                 style={[
                   styles.tabLabel,
-                  isSelected && styles.tabLabelActive,
-                  { color: isSelected ? colors.textPrimary : colors.textMuted },
+                  { color },
                 ]}
                 numberOfLines={1}
               >
                 {tab.label}
               </Text>
+              <View style={styles.indicatorSpacer} />
             </Pressable>
           );
         })}
+
+        {tabWidth > 0 ? (
+          <Animated.View
+            pointerEvents="none"
+            style={[styles.activeUnderline, indicatorStyle]}
+          />
+        ) : null}
       </View>
     </View>
   );
@@ -174,55 +194,48 @@ export function BottomNavBar({ activeRoute, onSelect }: BottomNavBarProps) {
 const styles = StyleSheet.create({
   dock: {
     width: '100%',
-    backgroundColor: colors.navBg,
+    backgroundColor: colors.surfaceDock,
     borderTopWidth: layout.borderWidth,
-    borderTopColor: colors.border,
-    paddingTop: spacing.xs,
-    paddingHorizontal: spacing.sm,
+    borderTopColor: colors.outline,
+    paddingTop: spacing.sm,
+    paddingHorizontal: spacing.page,
   },
   track: {
     width: '100%',
-    maxWidth: 520,
+    maxWidth: 448,
     alignSelf: 'center',
-    height: layout.bottomNavHeight,
     flexDirection: 'row',
-    alignItems: 'stretch',
+    alignItems: 'center',
+    gap: spacing.xs,
     position: 'relative',
-  },
-  activeIndicatorWrap: {
-    position: 'absolute',
-    top: 4,
-    bottom: 4,
-    left: 0,
-    paddingHorizontal: INDICATOR_INSET_X,
-  },
-  activeIndicator: {
-    flex: 1,
-    borderRadius: radii.md,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.border,
   },
   tabButton: {
     flex: 1,
     minHeight: layout.minTouchTarget,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 3,
+    gap: spacing.xs,
+    paddingVertical: spacing.xs,
     borderRadius: radii.md,
   },
   tabPressed: {
-    opacity: 0.7,
+    opacity: 0.72,
   },
   tabLabel: {
-    ...typography.meta,
-    fontSize: 11,
-    lineHeight: 13,
-    letterSpacing: 0.1,
-    fontWeight: '500',
+    ...typography.labelSm,
     includeFontPadding: false,
   },
-  tabLabelActive: {
-    fontWeight: '600',
+  indicatorSpacer: {
+    width: INDICATOR_WIDTH,
+    height: 2,
+  },
+  activeUnderline: {
+    position: 'absolute',
+    bottom: spacing.xs,
+    left: 0,
+    width: INDICATOR_WIDTH,
+    height: 2,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
   },
 });

@@ -26,7 +26,6 @@ import {
   Plug,
   RefreshCw,
   SlidersHorizontal,
-  Sparkles,
   Stethoscope,
   Trash2,
 } from 'lucide-react-native';
@@ -80,7 +79,7 @@ import {
   type ToolCallRecord,
   type VaultSlotStatus,
 } from '@/storage';
-import { colors, layout, radii, spacing, typography } from '@/theme';
+import { colors, layout, noFocusOutline, radii, spacing, typography } from '@/theme';
 
 const PROVIDER_PLACEHOLDERS: Record<ProviderId, string> = {
   openrouter: 'sk-or-v1-...',
@@ -547,10 +546,15 @@ export default function ControlHubScreen() {
         showsVerticalScrollIndicator={false}
       >
         <View style={styles.header}>
-          <Text style={typography.display}>Control</Text>
+          <Text style={typography.headline}>Control</Text>
           <LivingIndicator
             state={headerIndicatorState}
             label={headerIndicatorLabel}
+            tintColor={
+              headerIndicatorState === 'idle' && !hasProviderKey
+                ? colors.statusWarning
+                : undefined
+            }
           />
         </View>
 
@@ -582,7 +586,7 @@ export default function ControlHubScreen() {
           header={
             <View style={styles.sectionHeaderRow}>
               <View style={styles.sectionTitleWrap}>
-                <Sparkles size={16} strokeWidth={1.75} color={colors.textSecondary} />
+                <KeyRound size={16} strokeWidth={1.75} color={colors.textSecondary} />
                 <Text style={typography.heading}>AI Connection</Text>
               </View>
               <View
@@ -998,10 +1002,7 @@ export default function ControlHubScreen() {
           <View style={styles.advancedStack}>
             {/* Project rules */}
             <View style={styles.advancedBlock}>
-              <View style={styles.sectionTitleWrap}>
-                <KeyRound size={14} strokeWidth={1.75} color={colors.textMuted} />
-                <Text style={typography.label}>Project rules</Text>
-              </View>
+              <Text style={typography.label}>Project rules</Text>
               <TextInput
                 value={agentRules}
                 onChangeText={setAgentRules}
@@ -1287,8 +1288,11 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
   },
   content: {
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.lg,
+    width: '100%',
+    maxWidth: 448 + spacing.page * 2,
+    alignSelf: 'center',
+    paddingHorizontal: spacing.page,
+    paddingTop: spacing.xl,
     paddingBottom: spacing.xxxl,
     gap: spacing.md,
   },
@@ -1308,11 +1312,11 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.sm,
   },
   feedbackSuccess: {
-    borderColor: 'rgba(52, 211, 153, 0.3)',
+    borderColor: 'rgba(16, 185, 129, 0.30)',
     backgroundColor: colors.statusSuccessSubtle,
   },
   feedbackError: {
-    borderColor: 'rgba(248, 113, 113, 0.32)',
+    borderColor: 'rgba(255, 84, 73, 0.32)',
     backgroundColor: colors.statusErrorSubtle,
   },
   feedbackText: {
@@ -1339,7 +1343,7 @@ const styles = StyleSheet.create({
     maxWidth: 130,
   },
   statusPillSaved: {
-    borderColor: 'rgba(52, 211, 153, 0.3)',
+    borderColor: 'rgba(16, 185, 129, 0.30)',
     backgroundColor: colors.statusSuccessSubtle,
   },
   statusPillEmpty: {
@@ -1422,6 +1426,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     fontSize: 14,
+    ...noFocusOutline,
   },
   monoInput: {
     ...typography.codeSmall,

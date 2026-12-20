@@ -1,4 +1,4 @@
-import { getDatabase } from '../db';
+import { getDatabase, runTransaction } from '../db';
 import {
   DEFAULT_MODEL_ROUTING,
   PROVIDER_IDS,
@@ -94,7 +94,7 @@ export async function saveModelRoutingConfig(
 
   const db = await getDatabase();
   const now = Date.now();
-  await db.withExclusiveTransactionAsync(async (txn) => {
+  await runTransaction(db, async (txn) => {
     const entries: [AppSettingKey, string][] = [
       ['activeProvider', next.activeProvider],
       ['activeModel', next.activeModel],

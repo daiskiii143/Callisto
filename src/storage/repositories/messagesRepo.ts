@@ -1,4 +1,4 @@
-import { createLocalId, getDatabase } from '../db';
+import { createLocalId, getDatabase, runTransaction } from '../db';
 import type {
   CreateMessageInput,
   CreateToolCallInput,
@@ -90,7 +90,7 @@ export async function addMessage(input: CreateMessageInput): Promise<MessageReco
   const id = input.id ?? createLocalId('msg');
   const now = Date.now();
 
-  await db.withExclusiveTransactionAsync(async (txn) => {
+  await runTransaction(db, async (txn) => {
     await txn.runAsync(
       `INSERT INTO messages (
          id, thread_id, role, content, model, provider,

@@ -131,9 +131,9 @@ export function ApprovalSheet({
       ? colors.statusSuccessSubtle
       : colors.statusWarningSubtle;
   const riskBorder = isDestructive
-    ? 'rgba(248, 113, 113, 0.34)'
+    ? 'rgba(255, 84, 73, 0.34)'
     : isRead
-      ? 'rgba(52, 211, 153, 0.32)'
+      ? 'rgba(16, 185, 129, 0.32)'
       : 'rgba(251, 191, 36, 0.34)';
 
   const previewText = formatArgsPreview(approval);

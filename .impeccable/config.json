@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "instrument sans",
+        "createdAt": "2026-12-20T15:19:40.378Z",
+        "reason": "Locked in user-provided Google Stitch design spec (stitch_callisto_monochrome_mobile_interface)"
+      }
+    ]
+  }
+}

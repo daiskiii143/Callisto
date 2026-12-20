@@ -17,7 +17,6 @@ import {
   ChevronDown,
   RefreshCw,
   Search,
-  Sparkles,
   X,
 } from 'lucide-react-native';
 
@@ -34,7 +33,7 @@ import {
   getSecret,
   type ProviderId,
 } from '@/storage';
-import { colors, layout, radii, spacing, typography } from '@/theme';
+import { colors, layout, noFocusOutline, radii, spacing, typography } from '@/theme';
 import { SpringButton } from './SpringButton';
 
 export const PROVIDER_SHORT_LABELS: Record<ProviderId, string> = {
@@ -59,11 +58,24 @@ export interface ModelPickerSheetProps {
 function formatUpdatedAge(updatedAt: number | null): string | null {
   if (!updatedAt) return null;
   const diffMin = Math.floor((Date.now() - updatedAt) / 60_000);
-  if (diffMin < 1) return 'Updated just now';
-  if (diffMin < 60) return `Updated ${diffMin}m ago`;
+  if (diffMin < 1) return 'just now';
+  if (diffMin < 60) return `${diffMin}m ago`;
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `Updated ${diffHr}h ago`;
-  return `Cached`;
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return 'cached';
+}
+
+function getVendorLabel(model: ModelOption): string | null {
+  if (model.description) {
+    return model.description;
+  }
+  const slash = model.id.indexOf('/');
+  const vendor = slash > 0 ? model.id.slice(0, slash) : null;
+  const ctx = formatContextLength(model.contextLength);
+  if (vendor && ctx) return `${vendor} · ${ctx}`;
+  if (vendor) return vendor;
+  if (ctx) return ctx;
+  return null;
 }
 
 export function ModelPickerSheet({
@@ -121,7 +133,7 @@ export function ModelPickerSheet({
         setModels(result.models);
         setUpdatedAt(result.updatedAt);
         if (result.fromCache && result.error) {
-          setStatusNote('Offline · showing cached models');
+          setStatusNote('Offline · cached list');
         }
       } finally {
         setRefreshing(false);
@@ -167,15 +179,12 @@ export function ModelPickerSheet({
   const subtitleText =
     selectedProvider === 'openrouter'
       ? statusNote ??
-        [
-          freeCount > 0 ? `${freeCount} free` : null,
-          ageLabel,
-        ]
+        [freeCount > 0 ? `${freeCount} free` : null, ageLabel]
           .filter(Boolean)
           .join(' · ')
       : selectedProvider === 'custom'
-        ? 'Enter any compatible model ID'
-        : 'Curated models';
+        ? 'Compatible endpoint'
+        : null;
 
   return (
     <Modal
@@ -198,14 +207,14 @@ export function ModelPickerSheet({
         <View
           style={[
             styles.sheet,
-            { paddingBottom: Math.max(insets.bottom, spacing.lg) },
+            { paddingBottom: Math.max(insets.bottom, spacing.xl) },
           ]}
         >
           <View style={styles.grabber} />
 
           <View style={styles.header}>
             <View style={styles.headerCopy}>
-              <Text style={typography.heading}>Model</Text>
+              <Text style={styles.title}>Model</Text>
               {subtitleText ? (
                 <Text style={styles.subtitle} numberOfLines={1}>
                   {subtitleText}
@@ -233,7 +242,7 @@ export function ModelPickerSheet({
                     <ActivityIndicator size="small" color={colors.textSecondary} />
                   ) : (
                     <RefreshCw
-                      size={16}
+                      size={15}
                       strokeWidth={1.75}
                       color={colors.textSecondary}
                     />
@@ -251,48 +260,51 @@ export function ModelPickerSheet({
                   pressed && styles.pressed,
                 ]}
               >
-                <X size={18} strokeWidth={1.75} color={colors.textSecondary} />
+                <X size={17} strokeWidth={1.75} color={colors.textSecondary} />
               </Pressable>
             </View>
           </View>
 
           {!lockProvider ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.providerRow}
-            >
-              {PROVIDER_IDS.map((pid) => {
-                const isSelected = selectedProvider === pid;
-                return (
-                  <Pressable
-                    key={pid}
-                    onPress={() => {
-                      void haptics.selection();
-                      setSelectedProvider(pid);
-                      setSearchQuery('');
-                      setCustomExpanded(pid === 'custom');
-                    }}
-                    style={[
-                      styles.providerChip,
-                      isSelected && styles.providerChipActive,
-                    ]}
-                  >
-                    <Text
+            <View style={styles.providerStrip}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.providerRow}
+              >
+                {PROVIDER_IDS.map((pid) => {
+                  const isSelected = selectedProvider === pid;
+                  return (
+                    <Pressable
+                      key={pid}
+                      onPress={() => {
+                        void haptics.selection();
+                        setSelectedProvider(pid);
+                        setSearchQuery('');
+                        setCustomExpanded(pid === 'custom');
+                      }}
                       style={[
-                        styles.providerChipText,
-                        isSelected && styles.providerChipTextActive,
+                        styles.providerTab,
+                        isSelected && styles.providerTabActive,
                       ]}
                     >
-                      {PROVIDER_SHORT_LABELS[pid]}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
+                      <Text
+                        style={[
+                          styles.providerTabText,
+                          isSelected && styles.providerTabTextActive,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {PROVIDER_SHORT_LABELS[pid]}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
           ) : null}
 
-          {models.length > 7 ? (
+          {models.length > 8 ? (
             <View style={styles.searchWrap}>
               <Search size={14} strokeWidth={1.75} color={colors.textMuted} />
               <TextInput
@@ -318,13 +330,13 @@ export function ModelPickerSheet({
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
           >
-            {filteredModels.map((item) => {
+            {filteredModels.map((item, idx) => {
               const isSelected =
                 selectedProvider === activeProvider &&
                 (activeModel === item.id ||
                   (item.id === AUTO_FREE_MODEL_ID && !activeModel.trim()));
-              const isAuto = item.id === AUTO_FREE_MODEL_ID;
-              const ctx = formatContextLength(item.contextLength);
+              const isLast = idx === filteredModels.length - 1;
+              const subText = getVendorLabel(item);
 
               return (
                 <Pressable
@@ -332,49 +344,37 @@ export function ModelPickerSheet({
                   onPress={() => handleChooseModel(item.id)}
                   style={({ pressed }) => [
                     styles.modelRow,
+                    !isLast && styles.modelRowDivider,
                     isSelected && styles.modelRowActive,
                     pressed && styles.pressed,
                   ]}
                 >
                   <View style={styles.modelMain}>
-                    <View style={styles.modelTitleLine}>
-                      {isAuto ? (
-                        <Sparkles
-                          size={14}
-                          strokeWidth={1.85}
-                          color={colors.textPrimary}
-                        />
-                      ) : null}
-                      <Text
-                        style={[
-                          styles.modelLabel,
-                          isSelected && styles.modelLabelActive,
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {item.label}
-                      </Text>
-                      {item.isFree && !isAuto ? (
-                        <View style={styles.freeBadge}>
-                          <Text style={styles.freeBadgeText}>Free</Text>
-                        </View>
-                      ) : null}
-                    </View>
-                    <Text style={styles.modelSub} numberOfLines={1}>
-                      {item.description ??
-                        [item.id, ctx ? `${ctx} ctx` : null]
-                          .filter(Boolean)
-                          .join(' · ')}
+                    <Text
+                      style={[
+                        styles.modelLabel,
+                        isSelected && styles.modelLabelActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {item.label}
                     </Text>
+                    {subText ? (
+                      <Text style={styles.modelSub} numberOfLines={1}>
+                        {subText}
+                      </Text>
+                    ) : null}
                   </View>
 
-                  {isSelected ? (
-                    <Check
-                      size={17}
-                      strokeWidth={2.2}
-                      color={colors.textPrimary}
-                    />
-                  ) : null}
+                  <View style={styles.checkSlot}>
+                    {isSelected ? (
+                      <Check
+                        size={16}
+                        strokeWidth={2.2}
+                        color={colors.textPrimary}
+                      />
+                    ) : null}
+                  </View>
                 </Pressable>
               );
             })}
@@ -394,7 +394,7 @@ export function ModelPickerSheet({
                 >
                   <Text style={styles.customToggleText}>Custom model ID</Text>
                   <ChevronDown
-                    size={15}
+                    size={14}
                     strokeWidth={1.75}
                     color={colors.textMuted}
                     style={customExpanded ? styles.chevronOpen : undefined}
@@ -410,7 +410,7 @@ export function ModelPickerSheet({
                     placeholder={
                       selectedProvider === 'openrouter'
                         ? 'vendor/model-name:free'
-                        : 'Enter exact model ID'
+                        : 'Enter model ID'
                     }
                     placeholderTextColor={colors.textMuted}
                     autoCapitalize="none"
@@ -438,36 +438,37 @@ const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
     justifyContent: 'flex-end',
-    backgroundColor: 'rgba(0, 0, 0, 0.62)',
+    backgroundColor: 'rgba(0, 0, 0, 0.58)',
   },
   backdropTouch: {
     flex: 1,
   },
   sheet: {
-    maxHeight: '78%',
-    backgroundColor: '#111114',
-    borderTopLeftRadius: radii.xl + 4,
-    borderTopRightRadius: radii.xl + 4,
+    width: '100%',
+    maxWidth: 448,
+    alignSelf: 'center',
+    maxHeight: '76%',
+    backgroundColor: colors.surface,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
     borderTopWidth: layout.borderWidth,
-    borderLeftWidth: layout.borderWidth,
-    borderRightWidth: layout.borderWidth,
     borderColor: colors.borderStrong,
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.sm,
-    gap: spacing.md,
+    paddingTop: spacing.sm + 2,
   },
   grabber: {
-    width: 36,
+    width: 34,
     height: 4,
     borderRadius: radii.full,
-    backgroundColor: colors.borderStrong,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
     alignSelf: 'center',
-    marginBottom: spacing.xs,
+    marginBottom: spacing.md,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    paddingHorizontal: spacing.xl,
+    paddingBottom: spacing.md,
     gap: spacing.md,
   },
   headerCopy: {
@@ -475,146 +476,148 @@ const styles = StyleSheet.create({
     minWidth: 0,
     gap: 2,
   },
+  title: {
+    fontSize: 18,
+    lineHeight: 24,
+    fontWeight: '600',
+    letterSpacing: -0.3,
+    color: colors.textPrimary,
+    includeFontPadding: false,
+  },
   subtitle: {
     ...typography.caption,
+    fontSize: 12,
+    lineHeight: 16,
     color: colors.textMuted,
     includeFontPadding: false,
   },
   headerActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.xs,
+    gap: spacing.sm,
   },
   iconButton: {
-    width: 36,
-    height: 36,
+    width: 34,
+    height: 34,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.border,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
   },
   pressed: {
-    opacity: 0.72,
+    opacity: 0.65,
+  },
+  providerStrip: {
+    flexShrink: 0,
+    borderBottomWidth: layout.borderWidth,
+    borderBottomColor: 'rgba(255, 255, 255, 0.06)',
+    marginBottom: spacing.md,
   },
   providerRow: {
-    gap: spacing.xs,
-    paddingVertical: 2,
-  },
-  providerChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
-    borderRadius: radii.full,
-    backgroundColor: colors.surface,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.border,
+    gap: 0,
   },
-  providerChipActive: {
-    backgroundColor: colors.accent,
-    borderColor: colors.accent,
+  providerTab: {
+    minHeight: 40,
+    paddingHorizontal: spacing.sm - 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderBottomWidth: 2,
+    borderBottomColor: 'transparent',
   },
-  providerChipText: {
-    ...typography.caption,
+  providerTabActive: {
+    borderBottomColor: colors.textPrimary,
+  },
+  providerTabText: {
+    fontSize: 12,
+    lineHeight: 16,
     fontWeight: '500',
-    color: colors.textSecondary,
+    color: colors.textMuted,
     includeFontPadding: false,
   },
-  providerChipTextActive: {
-    color: colors.accentInk,
+  providerTabTextActive: {
+    color: colors.textPrimary,
     fontWeight: '600',
   },
   searchWrap: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    minHeight: 40,
-    borderRadius: radii.md,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
-    backgroundColor: colors.bg,
-    paddingHorizontal: spacing.md,
+    minHeight: 42,
+    marginHorizontal: spacing.xl,
+    marginBottom: spacing.md,
+    borderRadius: radii.full,
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    paddingHorizontal: spacing.md + 2,
   },
   searchInput: {
-    ...typography.caption,
-    fontSize: 13,
+    ...typography.bodySecondary,
     color: colors.textPrimary,
     flex: 1,
     paddingVertical: spacing.xs,
+    ...noFocusOutline,
   },
   list: {
-    flexGrow: 0,
+    flexShrink: 1,
   },
   listContent: {
-    gap: spacing.xs,
-    paddingBottom: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.md,
   },
   modelRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.md,
+    minHeight: 58,
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.md,
+    paddingVertical: 12,
     borderRadius: radii.md,
-    borderWidth: layout.borderWidth,
-    borderColor: 'transparent',
-    backgroundColor: colors.surface,
+  },
+  modelRowDivider: {
+    borderBottomWidth: layout.borderWidth,
+    borderBottomColor: 'rgba(255, 255, 255, 0.05)',
   },
   modelRowActive: {
-    backgroundColor: colors.surfaceElevated,
-    borderColor: colors.borderStrong,
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
   },
   modelMain: {
     flex: 1,
     minWidth: 0,
-    gap: 2,
-  },
-  modelTitleLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs + 2,
+    gap: 3,
   },
   modelLabel: {
-    ...typography.label,
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '500',
     color: colors.textPrimary,
-    flexShrink: 1,
     includeFontPadding: false,
   },
   modelLabelActive: {
     fontWeight: '600',
   },
   modelSub: {
-    ...typography.meta,
-    fontSize: 11,
+    fontSize: 12,
+    lineHeight: 16,
     color: colors.textMuted,
     includeFontPadding: false,
   },
-  freeBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    borderRadius: radii.full,
-    backgroundColor: colors.statusSuccessSubtle,
-    borderWidth: layout.borderWidth,
-    borderColor: 'rgba(52, 211, 153, 0.28)',
-  },
-  freeBadgeText: {
-    fontSize: 10,
-    lineHeight: 13,
-    fontWeight: '600',
-    color: colors.statusSuccess,
-    includeFontPadding: false,
+  checkSlot: {
+    width: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   emptyHint: {
     ...typography.caption,
     color: colors.textMuted,
     textAlign: 'center',
-    paddingVertical: spacing.lg,
+    paddingVertical: spacing.xl,
   },
   customSection: {
-    marginTop: spacing.xs,
-    borderTopWidth: layout.borderWidth,
-    borderTopColor: colors.border,
+    marginTop: spacing.md,
+    paddingHorizontal: spacing.md,
     paddingTop: spacing.sm,
     gap: spacing.sm,
   },
@@ -622,8 +625,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    minHeight: 36,
-    paddingHorizontal: spacing.xs,
+    minHeight: 38,
   },
   customToggleText: {
     ...typography.caption,
@@ -640,7 +642,7 @@ const styles = StyleSheet.create({
   },
   customInput: {
     flex: 1,
-    minHeight: 40,
+    minHeight: 42,
     borderRadius: radii.md,
     borderWidth: layout.borderWidth,
     borderColor: colors.borderStrong,
@@ -648,5 +650,6 @@ const styles = StyleSheet.create({
     color: colors.textPrimary,
     paddingHorizontal: spacing.md,
     fontSize: 13,
+    ...noFocusOutline,
   },
 });

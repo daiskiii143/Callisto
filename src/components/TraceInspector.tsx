@@ -26,12 +26,12 @@ const TOOL_STATUS_META: Record<
   completed: {
     color: colors.statusSuccess,
     bg: colors.statusSuccessSubtle,
-    border: 'rgba(52, 211, 153, 0.3)',
+    border: 'rgba(16, 185, 129, 0.30)',
   },
   approved: {
     color: colors.statusSuccess,
     bg: colors.statusSuccessSubtle,
-    border: 'rgba(52, 211, 153, 0.3)',
+    border: 'rgba(16, 185, 129, 0.30)',
   },
   pending: {
     color: colors.statusWarning,
@@ -46,7 +46,7 @@ const TOOL_STATUS_META: Record<
   failed: {
     color: colors.statusError,
     bg: colors.statusErrorSubtle,
-    border: 'rgba(248, 113, 113, 0.32)',
+    border: 'rgba(255, 84, 73, 0.32)',
   },
 };
 
