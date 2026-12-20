@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Keyboard,
   KeyboardAvoidingView,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -15,14 +17,16 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   ArrowUp,
-  ArrowUpRight,
+  ChevronDown,
+  MessageSquare,
   Plus,
   Square,
+  X,
 } from 'lucide-react-native';
 
 import {
   ApprovalSheet,
-  ExpandablePill,
+  ModelPickerSheet,
   SpringButton,
   SurfaceCard,
 } from '@/components';
@@ -39,9 +43,13 @@ import {
 } from '@/agent';
 import { LivingIndicator, haptics, type LivingIndicatorState } from '@/motion';
 import {
+  AUTO_FREE_MODEL_ID,
   PROVIDER_DEFAULTS,
+  getCachedModels,
+  getModelShortLabel,
   streamChatCompletion,
   type ChatMessageInput,
+  type ModelOption,
 } from '@/providers';
 import {
   DEFAULT_MODEL_ROUTING,
@@ -53,9 +61,16 @@ import {
   threadsRepo,
   type MessageRecord,
   type ModelRoutingConfig,
+  type ProviderId,
   type ThreadRecord,
 } from '@/storage';
 import { colors, layout, radii, spacing, typography } from '@/theme';
+
+const STARTER_CHIPS = [
+  'Build a portfolio site',
+  'Explain a repo file',
+  'Draft a landing page',
+] as const;
 
 function formatLatency(ms: number | null): string | null {
   if (ms === null || ms < 0) {
@@ -85,7 +100,7 @@ function formatCost(cost: number | null): string | null {
 function deriveThreadTitle(prompt: string): string {
   const clean = prompt.replace(/\s+/g, ' ').trim();
   if (!clean) {
-    return 'New session';
+    return 'New chat';
   }
   return clean.length > 42 ? `${clean.slice(0, 42).trimEnd()}...` : clean;
 }
@@ -102,11 +117,14 @@ export default function CommandCanvasScreen() {
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [activeThread, setActiveThread] = useState<ThreadRecord | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
-  const [threadMenuOpen, setThreadMenuOpen] = useState(false);
+  const [threadSheetOpen, setThreadSheetOpen] = useState(false);
 
   const [routing, setRouting] = useState<ModelRoutingConfig>(DEFAULT_MODEL_ROUTING);
+  const [cachedModels, setCachedModels] = useState<ModelOption[]>([]);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [hasActiveKey, setHasActiveKey] = useState<boolean>(true);
   const [promptText, setPromptText] = useState('');
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
 
   const [streaming, setStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState('');
@@ -120,8 +138,25 @@ export default function CommandCanvasScreen() {
     useState<PendingToolApproval | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
 
-  const bottomClearance =
-    layout.bottomNavHeight + Math.max(insets.bottom, spacing.sm) + spacing.sm;
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent =
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, () => {
+      setKeyboardVisible(true);
+      requestAnimationFrame(() => {
+        scrollRef.current?.scrollToEnd({ animated: true });
+      });
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardVisible(false);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   const loadPendingApprovalForThread = useCallback(async (threadId: string) => {
     try {
@@ -164,13 +199,14 @@ export default function CommandCanvasScreen() {
       setProjectId(proj.id);
       setAgentRules(proj.agentRules);
 
-      const defaults = PROVIDER_DEFAULTS[cfg.activeProvider];
-      if (!defaults.requiresApiKey) {
-        setHasActiveKey(Boolean(cfg.customBaseUrl.trim()));
-      } else {
-        const key = await getSecret(cfg.activeProvider);
-        setHasActiveKey(Boolean(key));
-      }
+      const [key, cached] = await Promise.all([
+        PROVIDER_DEFAULTS[cfg.activeProvider].requiresApiKey
+          ? getSecret(cfg.activeProvider)
+          : Promise.resolve(cfg.customBaseUrl.trim() ? 'ok' : null),
+        getCachedModels(cfg.activeProvider),
+      ]);
+      setHasActiveKey(Boolean(key));
+      setCachedModels(cached.models);
     } catch {
       // Leave prior state intact; surface errors on explicit actions.
     }
@@ -191,7 +227,7 @@ export default function CommandCanvasScreen() {
       if (!current) {
         current = await threadsRepo.createThread({
           projectId: proj.id,
-          title: 'New session',
+          title: 'New chat',
         });
         setThreads([current]);
       } else {
@@ -204,12 +240,12 @@ export default function CommandCanvasScreen() {
       await loadPendingApprovalForThread(current.id);
     } catch (error) {
       const msg =
-        error instanceof Error ? error.message : 'Could not load threads.';
+        error instanceof Error ? error.message : 'Could not load chats.';
       setErrorBanner(msg);
       setStatusState('error');
       setStatusLabel('Error');
     }
-  }, []);
+  }, [loadPendingApprovalForThread]);
 
   useEffect(() => {
     void loadWorkspace();
@@ -240,12 +276,39 @@ export default function CommandCanvasScreen() {
     stickToBottomRef.current = distanceFromBottom < 80;
   };
 
+  const handleSelectModel = async (provider: ProviderId, modelId: string) => {
+    try {
+      const next = await settingsRepo.saveModelRoutingConfig({
+        activeProvider: provider,
+        activeModel: modelId,
+      });
+      setRouting(next);
+      const [key, cached] = await Promise.all([
+        PROVIDER_DEFAULTS[provider].requiresApiKey
+          ? getSecret(provider)
+          : Promise.resolve(next.customBaseUrl.trim() ? 'ok' : null),
+        getCachedModels(provider),
+      ]);
+      setHasActiveKey(Boolean(key));
+      setCachedModels(cached.models);
+      setErrorBanner(null);
+      if (statusState === 'error') {
+        setStatusState('idle');
+        setStatusLabel('Ready');
+      }
+    } catch (error) {
+      setErrorBanner(
+        error instanceof Error ? error.message : 'Could not switch model.',
+      );
+    }
+  };
+
   const handleSelectThread = async (thread: ThreadRecord) => {
     if (streaming) {
       return;
     }
     void haptics.selection();
-    setThreadMenuOpen(false);
+    setThreadSheetOpen(false);
     setErrorBanner(null);
     setProposedSpec(null);
     setPendingSpecPrompt(null);
@@ -263,7 +326,7 @@ export default function CommandCanvasScreen() {
       return;
     }
     void haptics.light();
-    setThreadMenuOpen(false);
+    setThreadSheetOpen(false);
     setErrorBanner(null);
     setProposedSpec(null);
     setPendingSpecPrompt(null);
@@ -271,7 +334,7 @@ export default function CommandCanvasScreen() {
     const pid = projectId ?? (await projectsRepo.getOrCreateDefaultProject()).id;
     const created = await threadsRepo.createThread({
       projectId: pid,
-      title: 'New session',
+      title: 'New chat',
     });
     setProjectId(pid);
     setThreads((prev) => [created, ...prev]);
@@ -302,7 +365,10 @@ export default function CommandCanvasScreen() {
       setProjectId(pid);
       setActiveThread(thread);
       setThreads((prev) => [thread as ThreadRecord, ...prev]);
-    } else if (messages.length === 0 && thread.title === 'New session') {
+    } else if (
+      messages.length === 0 &&
+      (thread.title === 'New chat' || thread.title === 'New session')
+    ) {
       const nextTitle = deriveThreadTitle(trimmed);
       await threadsRepo.renameThread(thread.id, nextTitle);
       const renamed = { ...thread, title: nextTitle, updatedAt: Date.now() };
@@ -365,7 +431,7 @@ export default function CommandCanvasScreen() {
             scrollToEndIfSticky(false);
           } else if (event.type === 'status') {
             setStatusState('thinking');
-            setStatusLabel(event.status === 'fallback' ? 'Fallback' : 'Retrying');
+            setStatusLabel(event.status === 'fallback' ? 'Switching' : 'Retrying');
           }
         },
       });
@@ -401,12 +467,12 @@ export default function CommandCanvasScreen() {
       } else {
         void haptics.success();
         setStatusState('idle');
-        setStatusLabel(result.usedFallback ? 'Fallback done' : 'Ready');
+        setStatusLabel('Ready');
       }
       scrollToEndIfSticky(true);
     } catch (error) {
       const msg =
-        error instanceof Error ? error.message : 'Streaming request failed.';
+        error instanceof Error ? error.message : 'Request failed. Please try again.';
       setErrorBanner(msg);
       setStatusState('error');
       setStatusLabel('Error');
@@ -418,8 +484,8 @@ export default function CommandCanvasScreen() {
     }
   };
 
-  const handleSend = async () => {
-    const trimmed = promptText.trim();
+  const handleSend = async (overridePrompt?: string) => {
+    const trimmed = (overridePrompt ?? promptText).trim();
     if (!trimmed || streaming) {
       return;
     }
@@ -430,7 +496,7 @@ export default function CommandCanvasScreen() {
       setPendingSpecPrompt(trimmed);
       setPromptText('');
       setStatusState('thinking');
-      setStatusLabel('Spec gate');
+      setStatusLabel('Review');
       void haptics.selection();
       return;
     }
@@ -483,11 +549,11 @@ export default function CommandCanvasScreen() {
         await checkpointsRepo.updateCheckpointStatus(ckpt.id, 'running');
       }
       setStatusState('idle');
-      setStatusLabel(`Approved ${approval.toolName}`);
+      setStatusLabel(`Approved`);
       await loadPendingApprovalForThread(approval.threadId);
     } catch (error) {
       setErrorBanner(
-        error instanceof Error ? error.message : 'Failed to approve tool call.',
+        error instanceof Error ? error.message : 'Failed to approve action.',
       );
     } finally {
       setApprovalBusy(false);
@@ -507,119 +573,117 @@ export default function CommandCanvasScreen() {
         await checkpointsRepo.updateCheckpointStatus(ckpt.id, 'completed');
       }
       setStatusState('idle');
-      setStatusLabel(`Rejected ${approval.toolName}`);
+      setStatusLabel('Rejected');
       await loadPendingApprovalForThread(approval.threadId);
     } catch (error) {
       setErrorBanner(
-        error instanceof Error ? error.message : 'Failed to reject tool call.',
+        error instanceof Error ? error.message : 'Failed to reject action.',
       );
     } finally {
       setApprovalBusy(false);
     }
   };
 
-  const activeProviderMeta = PROVIDER_DEFAULTS[routing.activeProvider];
+  const modelPillLabel = getModelShortLabel(
+    routing.activeProvider,
+    routing.activeModel || AUTO_FREE_MODEL_ID,
+    cachedModels,
+  );
   const visibleMessages = messages.filter((m) => m.role !== 'system');
+  const indicatorDotColor =
+    statusState === 'error'
+      ? colors.statusError
+      : statusState === 'idle'
+        ? hasActiveKey
+          ? colors.statusSuccess
+          : colors.statusWarning
+        : colors.accent;
 
   return (
     <KeyboardAvoidingView
       style={[styles.screen, { paddingTop: insets.top }]}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
-      <View style={styles.topArea}>
-        <View style={styles.header}>
-          <Text style={typography.display}>Callisto</Text>
-          <LivingIndicator state={statusState} label={statusLabel} />
-        </View>
+      <View style={styles.header}>
+        <Pressable
+          onPress={() => {
+            if (threads.length > 0) {
+              void haptics.selection();
+              setThreadSheetOpen(true);
+            }
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Callisto chats"
+          style={({ pressed }) => [styles.brandButton, pressed && styles.pressed]}
+        >
+          <Text style={styles.wordmark}>Callisto</Text>
+          {threads.length > 1 ? (
+            <ChevronDown size={14} strokeWidth={2} color={colors.textMuted} />
+          ) : null}
+        </Pressable>
 
-        <View style={styles.threadBar}>
-          <ExpandablePill
-            label={activeThread?.title ?? 'New session'}
-            status={statusState}
-            meta={`${visibleMessages.length}`}
-            expanded={threadMenuOpen}
-            onToggle={setThreadMenuOpen}
-            style={styles.threadPill}
+        <View style={styles.headerRight}>
+          <Pressable
+            onPress={() => {
+              void haptics.selection();
+              setModelPickerOpen(true);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={`Model: ${modelPillLabel}`}
+            style={({ pressed }) => [styles.modelPill, pressed && styles.pressed]}
           >
-            <View style={styles.threadList}>
-              {threads.map((item) => {
-                const isCurrent = item.id === activeThread?.id;
-                return (
-                  <Pressable
-                    key={item.id}
-                    onPress={() => {
-                      void handleSelectThread(item);
-                    }}
-                    style={({ pressed }) => [
-                      styles.threadRow,
-                      isCurrent && styles.threadRowActive,
-                      pressed && styles.pressedOpacity,
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.threadRowTitle,
-                        isCurrent && { color: colors.textPrimary },
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {item.title}
-                    </Text>
-                    {isCurrent ? (
-                      <Text style={typography.meta}>Active</Text>
-                    ) : null}
-                  </Pressable>
-                );
-              })}
-            </View>
-          </ExpandablePill>
+            <LivingIndicator
+              state={statusState}
+              tintColor={indicatorDotColor}
+            />
+            <Text style={styles.modelPillText} numberOfLines={1}>
+              {modelPillLabel}
+            </Text>
+            <ChevronDown size={12} strokeWidth={2} color={colors.textMuted} />
+          </Pressable>
 
-          <SpringButton
-            label="New"
-            variant="secondary"
-            size="md"
-            disabled={streaming}
-            icon={<Plus size={15} strokeWidth={1.75} color={colors.textPrimary} />}
+          <Pressable
             onPress={() => {
               void handleNewThread();
             }}
-          />
+            disabled={streaming}
+            accessibilityRole="button"
+            accessibilityLabel="New chat"
+            style={({ pressed }) => [
+              styles.newChatBtn,
+              streaming && styles.disabledBtn,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Plus size={18} strokeWidth={1.9} color={colors.textPrimary} />
+          </Pressable>
         </View>
-
-        {!hasActiveKey ? (
-          <SurfaceCard elevated padding={spacing.md}>
-            <View style={styles.missingKeyRow}>
-              <View style={styles.missingKeyCopy}>
-                <Text style={typography.label}>
-                  {`${activeProviderMeta.displayName} key not set`}
-                </Text>
-                <Text style={typography.caption}>
-                  Add a key or base URL in Control Hub to start streaming.
-                </Text>
-              </View>
-              <SpringButton
-                label="Control"
-                size="sm"
-                variant="primary"
-                iconPosition="right"
-                icon={<ArrowUpRight size={14} strokeWidth={1.75} color={colors.accentInk} />}
-                onPress={() => router.navigate('/control')}
-              />
-            </View>
-          </SurfaceCard>
-        ) : null}
-
-        {errorBanner ? (
-          <View style={styles.errorBanner}>
-            <Text style={styles.errorBannerText}>{errorBanner}</Text>
-          </View>
-        ) : null}
       </View>
+
+      {errorBanner ? (
+        <View style={styles.errorWrap}>
+          <View style={styles.errorBanner}>
+            <Text style={styles.errorBannerText} numberOfLines={3}>
+              {errorBanner}
+            </Text>
+            <Pressable
+              onPress={() => setErrorBanner(null)}
+              hitSlop={8}
+              accessibilityLabel="Dismiss error"
+            >
+              <X size={14} strokeWidth={2} color={colors.statusError} />
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
 
       <ScrollView
         ref={scrollRef}
         style={styles.feed}
-        contentContainerStyle={styles.feedContent}
+        contentContainerStyle={[
+          styles.feedContent,
+          visibleMessages.length === 0 && !streaming && styles.feedContentEmpty,
+        ]}
         keyboardShouldPersistTaps="handled"
         onScroll={handleScroll}
         scrollEventThrottle={32}
@@ -627,21 +691,53 @@ export default function CommandCanvasScreen() {
       >
         {visibleMessages.length === 0 && !streaming ? (
           <View style={styles.emptyState}>
-            <Text style={typography.heading}>Ready to build</Text>
-            <Text style={styles.emptyCopy}>
-              {`${activeProviderMeta.displayName} · ${routing.activeModel}`}
-            </Text>
-            <Text style={styles.emptyHint}>
-              Send a prompt to stream directly from your configured BYOK provider.
-              All threads persist locally in SQLite.
-            </Text>
+            <Text style={styles.emptyGreeting}>What are we building?</Text>
+
+            {!hasActiveKey ? (
+              <Pressable
+                onPress={() => {
+                  void haptics.selection();
+                  router.navigate('/control');
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Add API key to start"
+                style={({ pressed }) => [
+                  styles.addKeyPill,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.addKeyPillText}>Add API key to start →</Text>
+              </Pressable>
+            ) : null}
+
+            <View style={styles.starterRow}>
+              {STARTER_CHIPS.map((prompt) => (
+                <Pressable
+                  key={prompt}
+                  onPress={() => {
+                    if (!hasActiveKey) {
+                      setPromptText(prompt);
+                      void haptics.selection();
+                      return;
+                    }
+                    void handleSend(prompt);
+                  }}
+                  style={({ pressed }) => [
+                    styles.starterChip,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.starterChipText}>{prompt}</Text>
+                </Pressable>
+              ))}
+            </View>
           </View>
         ) : null}
 
         {visibleMessages.map((msg) => {
           const isUser = msg.role === 'user';
           const telemetryParts = [
-            msg.model,
+            msg.model ? getModelShortLabel(routing.activeProvider, msg.model, cachedModels) : null,
             formatLatency(msg.latencyMs),
             formatTokens(msg.inputTokens, msg.outputTokens),
             formatCost(msg.estCostUsd),
@@ -693,85 +789,74 @@ export default function CommandCanvasScreen() {
         ) : null}
       </ScrollView>
 
-        {proposedSpec ? (
-          <View style={styles.specGateWrap}>
-            <SurfaceCard
-              elevated
-              active
-              collapsible
-              defaultExpanded
-              toggleAccessibilityLabel="Toggle design spec gate"
-              header={
-                <View style={styles.specHeader}>
-                  <Text style={typography.heading}>Design spec gate</Text>
-                  <Text style={typography.caption} numberOfLines={1}>
-                    {proposedSpec.title}
-                  </Text>
-                </View>
-              }
-            >
-              <View style={styles.specBody}>
-                <View style={styles.specField}>
-                  <Text style={styles.specLabel}>Aesthetic direction</Text>
-                  <TextInput
-                    value={proposedSpec.aestheticDirection}
-                    onChangeText={(text) =>
-                      setProposedSpec((prev) =>
-                        prev ? updateDesignSpec(prev, { aestheticDirection: text }) : prev,
-                      )
-                    }
-                    multiline
-                    style={styles.specInput}
-                  />
-                </View>
-
-                <View style={styles.specField}>
-                  <Text style={styles.specLabel}>Palette</Text>
-                  <View style={styles.specSwatches}>
-                    {proposedSpec.paletteTokens.map((token) => (
-                      <View key={token.name} style={styles.specSwatchChip}>
-                        <View
-                          style={[
-                            styles.specSwatchDot,
-                            { backgroundColor: token.hex },
-                          ]}
-                        />
-                        <Text style={typography.meta}>{token.name}</Text>
-                      </View>
-                    ))}
-                  </View>
-                </View>
-
-                <View style={styles.specActions}>
-                  <SpringButton
-                    label="Approve & Build"
-                    variant="primary"
-                    size="sm"
-                    onPress={() => {
-                      void handleApproveSpec();
-                    }}
-                  />
-                  <SpringButton
-                    label="Skip"
-                    variant="secondary"
-                    size="sm"
-                    onPress={() => {
-                      void handleSkipSpec();
-                    }}
-                  />
-                  <SpringButton
-                    label="Cancel"
-                    variant="ghost"
-                    size="sm"
-                    onPress={handleCancelSpec}
-                  />
-                </View>
+      {proposedSpec ? (
+        <View style={styles.specGateWrap}>
+          <SurfaceCard
+            elevated
+            active
+            collapsible
+            defaultExpanded
+            padding={spacing.md}
+            toggleAccessibilityLabel="Toggle design plan"
+            header={
+              <View style={styles.specHeader}>
+                <Text style={typography.heading}>Quick design plan</Text>
+                <Text style={typography.caption} numberOfLines={1}>
+                  {proposedSpec.title}
+                </Text>
               </View>
-            </SurfaceCard>
-          </View>
-        ) : null}
+            }
+          >
+            <View style={styles.specBody}>
+              <View style={styles.specField}>
+                <Text style={styles.specLabel}>Direction</Text>
+                <TextInput
+                  value={proposedSpec.aestheticDirection}
+                  onChangeText={(text) =>
+                    setProposedSpec((prev) =>
+                      prev ? updateDesignSpec(prev, { aestheticDirection: text }) : prev,
+                    )
+                  }
+                  multiline
+                  style={styles.specInput}
+                />
+              </View>
 
-      <View style={[styles.composerDock, { paddingBottom: bottomClearance }]}>
+              <View style={styles.specActions}>
+                <SpringButton
+                  label="Build"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => {
+                    void handleApproveSpec();
+                  }}
+                />
+                <SpringButton
+                  label="Skip"
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => {
+                    void handleSkipSpec();
+                  }}
+                />
+                <SpringButton
+                  label="Cancel"
+                  variant="ghost"
+                  size="sm"
+                  onPress={handleCancelSpec}
+                />
+              </View>
+            </View>
+          </SurfaceCard>
+        </View>
+      ) : null}
+
+      <View
+        style={[
+          styles.composerDock,
+          { paddingBottom: keyboardVisible ? spacing.sm : spacing.md },
+        ]}
+      >
         <View style={styles.composer}>
           <TextInput
             value={promptText}
@@ -785,29 +870,121 @@ export default function CommandCanvasScreen() {
             style={styles.composerInput}
           />
           {streaming ? (
-            <SpringButton
-              variant="danger"
-              size="md"
-              accessibilityLabel="Stop streaming"
-              icon={<Square size={15} strokeWidth={2} color={colors.statusError} />}
+            <Pressable
               onPress={handleStop}
-              style={styles.sendButton}
-            />
+              accessibilityRole="button"
+              accessibilityLabel="Stop response"
+              style={({ pressed }) => [
+                styles.stopButton,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Square size={14} strokeWidth={2.2} color={colors.statusError} />
+            </Pressable>
           ) : (
-            <SpringButton
-              variant="primary"
-              size="md"
-              accessibilityLabel="Send message"
-              disabled={!promptText.trim()}
-              icon={<ArrowUp size={17} strokeWidth={2} color={colors.accentInk} />}
+            <Pressable
               onPress={() => {
                 void handleSend();
               }}
-              style={styles.sendButton}
-            />
+              disabled={!promptText.trim()}
+              accessibilityRole="button"
+              accessibilityLabel="Send message"
+              style={({ pressed }) => [
+                styles.sendButton,
+                !promptText.trim() && styles.sendButtonDisabled,
+                pressed && Boolean(promptText.trim()) && styles.pressed,
+              ]}
+            >
+              <ArrowUp
+                size={18}
+                strokeWidth={2.2}
+                color={promptText.trim() ? colors.accentInk : colors.textMuted}
+              />
+            </Pressable>
           )}
         </View>
       </View>
+
+      <ModelPickerSheet
+        visible={modelPickerOpen}
+        activeProvider={routing.activeProvider}
+        activeModel={routing.activeModel}
+        onClose={() => setModelPickerOpen(false)}
+        onSelect={(provider, modelId) => {
+          void handleSelectModel(provider, modelId);
+        }}
+      />
+
+      <Modal
+        visible={threadSheetOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setThreadSheetOpen(false)}
+        statusBarTranslucent
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable
+            style={styles.modalDismiss}
+            onPress={() => setThreadSheetOpen(false)}
+          />
+          <View
+            style={[
+              styles.threadSheet,
+              { paddingBottom: Math.max(insets.bottom, spacing.lg) },
+            ]}
+          >
+            <View style={styles.grabber} />
+            <View style={styles.threadSheetHeader}>
+              <Text style={typography.heading}>Chats</Text>
+              <SpringButton
+                label="New"
+                size="sm"
+                variant="primary"
+                icon={<Plus size={14} strokeWidth={2} color={colors.accentInk} />}
+                onPress={() => {
+                  void handleNewThread();
+                }}
+              />
+            </View>
+            <ScrollView
+              contentContainerStyle={styles.threadSheetList}
+              showsVerticalScrollIndicator={false}
+            >
+              {threads.map((item) => {
+                const isCurrent = item.id === activeThread?.id;
+                return (
+                  <Pressable
+                    key={item.id}
+                    onPress={() => {
+                      void handleSelectThread(item);
+                    }}
+                    style={({ pressed }) => [
+                      styles.threadRow,
+                      isCurrent && styles.threadRowActive,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <MessageSquare
+                      size={15}
+                      strokeWidth={1.75}
+                      color={isCurrent ? colors.textPrimary : colors.textMuted}
+                    />
+                    <Text
+                      style={[
+                        styles.threadRowTitle,
+                        isCurrent && styles.threadRowTitleActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {item.title}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
 
       <ApprovalSheet
         approval={pendingApproval}
@@ -828,62 +1005,86 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bg,
   },
-  topArea: {
-    paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.lg,
-    gap: spacing.sm,
-  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: spacing.md,
-  },
-  threadBar: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
+    paddingHorizontal: layout.screenPaddingX,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.sm,
     gap: spacing.sm,
+    borderBottomWidth: layout.borderWidth,
+    borderBottomColor: 'rgba(255, 255, 255, 0.05)',
   },
-  threadPill: {
-    flex: 1,
-  },
-  threadList: {
-    gap: spacing.xs,
-  },
-  threadRow: {
+  brandButton: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    minHeight: 40,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radii.sm,
-    gap: spacing.sm,
+    gap: 4,
+    paddingVertical: spacing.xs,
   },
-  threadRowActive: {
-    backgroundColor: colors.surfaceElevated,
+  wordmark: {
+    fontSize: 20,
+    lineHeight: 24,
+    fontWeight: '600',
+    letterSpacing: -0.5,
+    color: colors.textPrimary,
+    includeFontPadding: false,
   },
-  threadRowTitle: {
+  headerRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs + 2,
+    flexShrink: 1,
+  },
+  modelPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    height: 36,
+    maxWidth: 185,
+    paddingHorizontal: spacing.md - 2,
+    borderRadius: radii.full,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surface,
+  },
+  modelPillText: {
     ...typography.caption,
-    color: colors.textSecondary,
-    flex: 1,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+    color: colors.textPrimary,
+    flexShrink: 1,
+    includeFontPadding: false,
   },
-  pressedOpacity: {
-    opacity: 0.75,
-  },
-  missingKeyRow: {
-    flexDirection: 'row',
+  newChatBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: radii.full,
     alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.md,
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
   },
-  missingKeyCopy: {
-    flex: 1,
-    gap: 2,
+  disabledBtn: {
+    opacity: 0.45,
+  },
+  pressed: {
+    opacity: 0.72,
+  },
+  errorWrap: {
+    paddingHorizontal: layout.screenPaddingX,
+    paddingTop: spacing.sm,
   },
   errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
     borderRadius: radii.md,
     borderWidth: layout.borderWidth,
-    borderColor: 'rgba(248, 113, 113, 0.32)',
+    borderColor: 'rgba(248, 113, 113, 0.3)',
     backgroundColor: colors.statusErrorSubtle,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
@@ -891,31 +1092,70 @@ const styles = StyleSheet.create({
   errorBannerText: {
     ...typography.caption,
     color: colors.statusError,
+    flex: 1,
   },
   feed: {
     flex: 1,
   },
   feedContent: {
     paddingHorizontal: layout.screenPaddingX,
-    paddingVertical: spacing.lg,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.lg,
     gap: spacing.md,
+    flexGrow: 1,
+  },
+  feedContentEmpty: {
+    justifyContent: 'center',
   },
   emptyState: {
-    marginTop: spacing.xxxl,
     alignItems: 'center',
+    gap: spacing.lg,
+    paddingHorizontal: spacing.sm,
+    paddingBottom: spacing.xxxl,
+  },
+  emptyGreeting: {
+    fontSize: 26,
+    lineHeight: 32,
+    fontWeight: '600',
+    letterSpacing: -0.6,
+    color: colors.textPrimary,
+    textAlign: 'center',
+  },
+  addKeyPill: {
+    paddingHorizontal: spacing.md + 2,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.full,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surface,
+  },
+  addKeyPillText: {
+    ...typography.label,
+    fontSize: 13,
+    color: colors.textPrimary,
+    includeFontPadding: false,
+  },
+  starterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
     gap: spacing.sm,
-    paddingHorizontal: spacing.lg,
   },
-  emptyCopy: {
-    ...typography.codeSmall,
+  starterChip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 1,
+    borderRadius: radii.full,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  starterChipText: {
+    ...typography.caption,
+    fontSize: 13,
+    lineHeight: 17,
     color: colors.textSecondary,
-    textAlign: 'center',
-  },
-  emptyHint: {
-    ...typography.bodySecondary,
-    textAlign: 'center',
-    maxWidth: 320,
-    marginTop: spacing.xs,
+    fontWeight: '500',
+    includeFontPadding: false,
   },
   messageWrap: {
     gap: spacing.xs,
@@ -933,7 +1173,7 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
   },
   userBubble: {
-    maxWidth: '86%',
+    maxWidth: '85%',
     backgroundColor: colors.surfaceElevated,
     borderColor: colors.borderStrong,
   },
@@ -955,18 +1195,60 @@ const styles = StyleSheet.create({
   },
   composerDock: {
     paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.sm,
+    paddingTop: spacing.xs + 2,
     backgroundColor: colors.bg,
+  },
+  composer: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: spacing.sm,
+    borderRadius: 26,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.surface,
+    paddingLeft: spacing.lg,
+    paddingRight: 6,
+    paddingVertical: 6,
+  },
+  composerInput: {
+    ...typography.body,
+    color: colors.textPrimary,
+    flex: 1,
+    minHeight: 38,
+    maxHeight: 120,
+    paddingTop: Platform.OS === 'ios' ? 8 : 6,
+    paddingBottom: Platform.OS === 'ios' ? 8 : 6,
+  },
+  sendButton: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.full,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sendButtonDisabled: {
+    backgroundColor: colors.surfaceElevated,
+  },
+  stopButton: {
+    width: 40,
+    height: 40,
+    borderRadius: radii.full,
+    backgroundColor: colors.statusErrorSubtle,
+    borderWidth: layout.borderWidth,
+    borderColor: 'rgba(248, 113, 113, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   specGateWrap: {
     paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.sm,
+    paddingTop: spacing.xs,
   },
   specHeader: {
     gap: 2,
   },
   specBody: {
-    gap: spacing.md,
+    gap: spacing.sm,
   },
   specField: {
     gap: spacing.xs,
@@ -985,61 +1267,68 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
-    minHeight: 56,
-  },
-  specSwatches: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.sm,
-  },
-  specSwatchChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    borderRadius: radii.full,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.border,
-    backgroundColor: colors.bg,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
-  },
-  specSwatchDot: {
-    width: 10,
-    height: 10,
-    borderRadius: radii.full,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
+    minHeight: 52,
   },
   specActions: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    flexWrap: 'wrap',
   },
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    gap: spacing.sm,
-    borderRadius: radii.xl,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
-    backgroundColor: colors.surface,
-    padding: spacing.xs,
-    paddingLeft: spacing.md,
-  },
-  composerInput: {
-    ...typography.body,
-    color: colors.textPrimary,
+  modalBackdrop: {
     flex: 1,
-    minHeight: layout.minTouchTarget,
-    maxHeight: 120,
+    justifyContent: 'flex-end',
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+  },
+  modalDismiss: {
+    flex: 1,
+  },
+  threadSheet: {
+    maxHeight: '60%',
+    backgroundColor: '#111114',
+    borderTopLeftRadius: radii.xl + 4,
+    borderTopRightRadius: radii.xl + 4,
+    borderTopWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+    paddingHorizontal: spacing.lg,
     paddingTop: spacing.sm,
+    gap: spacing.md,
+  },
+  grabber: {
+    width: 36,
+    height: 4,
+    borderRadius: radii.full,
+    backgroundColor: colors.borderStrong,
+    alignSelf: 'center',
+  },
+  threadSheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  threadSheetList: {
+    gap: spacing.xs,
     paddingBottom: spacing.sm,
   },
-  sendButton: {
-    width: layout.minTouchTarget,
-    height: layout.minTouchTarget,
-    paddingHorizontal: 0,
-    borderRadius: radii.full,
+  threadRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    minHeight: layout.minTouchTarget,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.md,
+    backgroundColor: colors.surface,
+  },
+  threadRowActive: {
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+  },
+  threadRowTitle: {
+    ...typography.label,
+    color: colors.textSecondary,
+    flex: 1,
+  },
+  threadRowTitleActive: {
+    color: colors.textPrimary,
   },
 });

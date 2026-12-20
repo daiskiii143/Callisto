@@ -1,6 +1,10 @@
 import { getSecret, settingsRepo } from '@/storage';
 
 import { getProviderAdapter } from './adapters';
+import {
+  AUTO_FREE_MODEL_ID,
+  resolveOpenRouterAutoCandidates,
+} from './models';
 import { ProviderHttpError, postSseStream } from './sse';
 import {
   PROVIDER_DEFAULTS,
@@ -25,8 +29,10 @@ export interface StreamChatOptions {
   provider?: ProviderId;
   model?: string;
   baseUrl?: string;
-  /** Disable fallback routing when testing a specific provider. */
+  /** Disable cross-provider fallback routing when testing a specific provider. */
   disableFallback?: boolean;
+  /** Disable auto free-model cycling when testing an exact model ID. */
+  disableAutoCandidates?: boolean;
   /** Maximum retries per target provider on transient 429/5xx/network errors. */
   maxRetries?: number;
   /** Request timeout per attempt in milliseconds. */
@@ -39,6 +45,7 @@ interface ResolvedTarget {
   model: string;
   baseUrl: string;
   isFallback: boolean;
+  isAutoCandidate?: boolean;
 }
 
 const DEFAULT_MAX_RETRIES = 2;
@@ -87,17 +94,39 @@ function mergeUsage(base: TokenUsage, incoming: TokenUsage): TokenUsage {
   };
 }
 
-function canSwitchToFallback(error: unknown): boolean {
+function canSwitchToFallback(error: unknown, isAutoCandidate = false): boolean {
   if (error instanceof ProviderHttpError) {
     if (error.isAborted) {
       return false;
     }
-    return (
+    if (
       error.retryable ||
       error.status === 404 ||
       error.status === 429 ||
       error.status === 503
-    );
+    ) {
+      return true;
+    }
+    if (isAutoCandidate) {
+      if (
+        error.status === 400 ||
+        error.status === 402 ||
+        error.status === 500 ||
+        error.status === 502 ||
+        error.status === 504 ||
+        error.isTimeout ||
+        error.isNetworkError
+      ) {
+        return true;
+      }
+      if (
+        /rate.?limit|no endpoints|temporarily|unavailable|overloaded|not found|deprecated|capacity|credit/i.test(
+          error.message,
+        )
+      ) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -180,6 +209,40 @@ async function runSingleAttempt(
   }
 }
 
+async function expandProviderTargets(
+  provider: ProviderId,
+  model: string,
+  baseUrl: string,
+  isFallback: boolean,
+  disableAutoCandidates: boolean,
+): Promise<ResolvedTarget[]> {
+  const isOpenRouterAuto =
+    provider === 'openrouter' &&
+    (!model || model === AUTO_FREE_MODEL_ID);
+
+  if (isOpenRouterAuto && !disableAutoCandidates) {
+    const apiKey = await getSecret('openrouter');
+    const candidates = await resolveOpenRouterAutoCandidates(apiKey);
+    return candidates.map((candidateId, index) => ({
+      provider,
+      model: candidateId,
+      baseUrl,
+      isFallback: isFallback || index > 0,
+      isAutoCandidate: true,
+    }));
+  }
+
+  return [
+    {
+      provider,
+      model: model || PROVIDER_DEFAULTS[provider].defaultModel,
+      baseUrl,
+      isFallback,
+      isAutoCandidate: false,
+    },
+  ];
+}
+
 async function resolveTargets(options: StreamChatOptions): Promise<ResolvedTarget[]> {
   const routing = await settingsRepo.getModelRoutingConfig();
   const primaryProvider = options.provider ?? routing.activeProvider;
@@ -193,14 +256,13 @@ async function resolveTargets(options: StreamChatOptions): Promise<ResolvedTarge
       ? routing.customBaseUrl.trim()
       : PROVIDER_DEFAULTS[primaryProvider].baseUrl);
 
-  const targets: ResolvedTarget[] = [
-    {
-      provider: primaryProvider,
-      model: primaryModel,
-      baseUrl: primaryBaseUrl,
-      isFallback: false,
-    },
-  ];
+  const targets = await expandProviderTargets(
+    primaryProvider,
+    primaryModel,
+    primaryBaseUrl,
+    false,
+    Boolean(options.disableAutoCandidates),
+  );
 
   if (!options.disableFallback && routing.fallbackProvider) {
     const fbProvider = routing.fallbackProvider;
@@ -211,15 +273,21 @@ async function resolveTargets(options: StreamChatOptions): Promise<ResolvedTarge
         ? routing.customBaseUrl.trim()
         : PROVIDER_DEFAULTS[fbProvider].baseUrl;
 
-    const isSame =
-      fbProvider === primaryProvider && fbModel === primaryModel;
-    if (!isSame) {
-      targets.push({
-        provider: fbProvider,
-        model: fbModel,
-        baseUrl: fbBaseUrl,
-        isFallback: true,
-      });
+    const fbTargets = await expandProviderTargets(
+      fbProvider,
+      fbModel,
+      fbBaseUrl,
+      true,
+      Boolean(options.disableAutoCandidates),
+    );
+
+    const existingKeys = new Set(targets.map((t) => `${t.provider}::${t.model}`));
+    for (const fb of fbTargets) {
+      const key = `${fb.provider}::${fb.model}`;
+      if (!existingKeys.has(key)) {
+        existingKeys.add(key);
+        targets.push(fb);
+      }
     }
   }
 
@@ -300,7 +368,11 @@ export async function streamChatCompletion(
       usedFallback = true;
     }
 
-    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const effectiveRetries = target.isAutoCandidate
+      ? Math.min(maxRetries, 1)
+      : maxRetries;
+
+    for (let attempt = 0; attempt <= effectiveRetries; attempt += 1) {
       const state = {
         content: '',
         toolMap: new Map<number, CompletedToolCall>(),
@@ -346,13 +418,31 @@ export async function streamChatCompletion(
         const isRetryable =
           error instanceof ProviderHttpError ? error.retryable : false;
 
+        // If an auto free candidate fails with rate-limit/404/unavailable, hop to the next free model fast.
+        const nextTarget = targets[tIdx + 1];
+        if (
+          nextTarget &&
+          state.content.length === 0 &&
+          target.isAutoCandidate &&
+          canSwitchToFallback(error, true)
+        ) {
+          options.onEvent?.({
+            type: 'status',
+            status: 'fallback',
+            message: `Switching to ${nextTarget.model}`,
+            provider: nextTarget.provider,
+            model: nextTarget.model,
+          });
+          break;
+        }
+
         // Only retry if no content was emitted yet so tokens are never duplicated.
-        if (isRetryable && attempt < maxRetries && state.content.length === 0) {
+        if (isRetryable && attempt < effectiveRetries && state.content.length === 0) {
           const waitMs = computeBackoffMs(attempt);
           options.onEvent?.({
             type: 'status',
             status: 'retrying',
-            message: `${defaults.displayName} busy — retrying (${attempt + 1}/${maxRetries})`,
+            message: `${defaults.displayName} busy — retrying (${attempt + 1}/${effectiveRetries})`,
             attempt: attempt + 1,
             provider: target.provider,
             model: target.model,
@@ -375,8 +465,7 @@ export async function streamChatCompletion(
         }
 
         // Switch to fallback only before tokens were emitted to avoid garbled merges.
-        const nextTarget = targets[tIdx + 1];
-        if (nextTarget && state.content.length === 0 && canSwitchToFallback(error)) {
+        if (nextTarget && state.content.length === 0 && canSwitchToFallback(error, target.isAutoCandidate)) {
           options.onEvent?.({
             type: 'status',
             status: 'fallback',

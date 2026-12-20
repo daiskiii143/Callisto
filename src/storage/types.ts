@@ -86,7 +86,8 @@ export type AppSettingKey =
   | 'fallbackProvider'
   | 'fallbackModel'
   | 'defaultAgentRules'
-  | 'mcpServers';
+  | 'mcpServers'
+  | 'cachedModels';
 
 export interface ModelRoutingConfig {
   activeProvider: ProviderId;
@@ -98,7 +99,7 @@ export interface ModelRoutingConfig {
 
 export const DEFAULT_MODEL_ROUTING: ModelRoutingConfig = {
   activeProvider: 'openrouter',
-  activeModel: 'anthropic/claude-sonnet-4',
+  activeModel: 'auto:free',
   fallbackProvider: null,
   fallbackModel: '',
   customBaseUrl: '',

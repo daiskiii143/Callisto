@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -12,22 +13,27 @@ import {
 import Animated, {
   FadeIn,
   FadeOut,
-  LinearTransition,
   useReducedMotion,
 } from 'react-native-reanimated';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
+  ArrowUpRight,
   ChevronDown,
+  FolderGit2,
   KeyRound,
   Plus,
   Plug,
+  RefreshCw,
+  SlidersHorizontal,
+  Sparkles,
   Stethoscope,
   Trash2,
 } from 'lucide-react-native';
 
 import {
-  ExpandablePill,
+  ModelPickerSheet,
+  PROVIDER_SHORT_LABELS,
   SpringButton,
   SurfaceCard,
   TraceInspector,
@@ -46,15 +52,19 @@ import {
   LivingIndicator,
   haptics,
   motionTiming,
-  springConfig,
   type LivingIndicatorState,
 } from '@/motion';
-import { testProviderConnection } from '@/providers';
+import {
+  AUTO_FREE_MODEL_ID,
+  getCachedModels,
+  getModelShortLabel,
+  refreshProviderModels,
+  testProviderConnection,
+  type ModelOption,
+} from '@/providers';
 import {
   DEFAULT_MODEL_ROUTING,
   PROVIDER_IDS,
-  SCHEMA_VERSION,
-  VAULT_SLOT_META,
   deleteSecret,
   listVaultStatus,
   messagesRepo,
@@ -64,6 +74,7 @@ import {
   threadsRepo,
   type MessageRecord,
   type ModelRoutingConfig,
+  type ProjectRecord,
   type ProviderId,
   type SecretSlot,
   type ToolCallRecord,
@@ -71,34 +82,14 @@ import {
 } from '@/storage';
 import { colors, layout, radii, spacing, typography } from '@/theme';
 
-const PROVIDER_LABELS: Record<ProviderId, string> = {
-  openrouter: 'OpenRouter',
-  gemini: 'Gemini',
-  groq: 'Groq',
-  openai: 'OpenAI',
-  anthropic: 'Anthropic',
-  custom: 'Custom',
+const PROVIDER_PLACEHOLDERS: Record<ProviderId, string> = {
+  openrouter: 'sk-or-v1-...',
+  gemini: 'AIza...',
+  groq: 'gsk_...',
+  openai: 'sk-...',
+  anthropic: 'sk-ant-...',
+  custom: 'Optional bearer token',
 };
-
-const SWATCHES = [
-  { name: 'bg', hex: colors.bg },
-  { name: 'surface', hex: colors.surface },
-  { name: 'elevated', hex: colors.surfaceElevated },
-  { name: 'accent', hex: colors.accent },
-  { name: 'success', hex: colors.statusSuccess },
-  { name: 'warning', hex: colors.statusWarning },
-  { name: 'error', hex: colors.statusError },
-] as const;
-
-const SPRINGS = Object.entries(springConfig) as [
-  keyof typeof springConfig,
-  (typeof springConfig)[keyof typeof springConfig],
-][];
-
-const rowLayoutTransition = LinearTransition.springify()
-  .mass(springConfig.fluid.mass)
-  .stiffness(springConfig.fluid.stiffness)
-  .damping(springConfig.fluid.damping);
 
 type FeedbackTone = 'neutral' | 'success' | 'error';
 
@@ -109,20 +100,22 @@ interface FeedbackBanner {
 
 export default function ControlHubScreen() {
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const reducedMotion = useReducedMotion();
-  const bottomClearance =
-    layout.bottomNavHeight + Math.max(insets.bottom, spacing.sm) + spacing.xxxl;
 
   const [loading, setLoading] = useState(true);
   const [vaultStatus, setVaultStatus] = useState<Partial<Record<SecretSlot, VaultSlotStatus>>>({});
-  const [expandedSlot, setExpandedSlot] = useState<SecretSlot | null>(null);
   const [keyDrafts, setKeyDrafts] = useState<Partial<Record<SecretSlot, string>>>({});
   const [busySlot, setBusySlot] = useState<SecretSlot | null>(null);
 
   const [routing, setRouting] = useState<ModelRoutingConfig>(DEFAULT_MODEL_ROUTING);
-  const [savingRouting, setSavingRouting] = useState(false);
+  const [models, setModels] = useState<ModelOption[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [customModelOpen, setCustomModelOpen] = useState(false);
+  const [customModelDraft, setCustomModelDraft] = useState('');
 
-  const [defaultProjectId, setDefaultProjectId] = useState<string | null>(null);
+  const [project, setProject] = useState<ProjectRecord | null>(null);
   const [agentRules, setAgentRules] = useState('');
   const [savingRules, setSavingRules] = useState(false);
 
@@ -153,6 +146,47 @@ export default function ControlHubScreen() {
 
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
 
+  const showFeedback = (text: string, tone: FeedbackTone = 'neutral') => {
+    setFeedback({ text, tone });
+  };
+
+  const loadModels = useCallback(
+    async (provider: ProviderId, forceRefresh = false, apiKeyOverride?: string) => {
+      const cached = await getCachedModels(provider);
+      setModels(cached.models);
+
+      if (provider !== 'openrouter') {
+        return;
+      }
+      const needsFetch =
+        forceRefresh ||
+        cached.updatedAt === null ||
+        Date.now() - cached.updatedAt > 6 * 60 * 60 * 1000;
+      if (!needsFetch) {
+        return;
+      }
+
+      setLoadingModels(true);
+      try {
+        const result = await refreshProviderModels('openrouter', apiKeyOverride);
+        setModels(result.models);
+        if (forceRefresh) {
+          if (result.fromCache && result.error) {
+            showFeedback('Offline — using saved model list.', 'neutral');
+          } else {
+            const freeCount = result.models.filter(
+              (m) => m.id !== AUTO_FREE_MODEL_ID && m.isFree,
+            ).length;
+            showFeedback(`Loaded ${freeCount} free models.`, 'success');
+          }
+        }
+      } finally {
+        setLoadingModels(false);
+      }
+    },
+    [],
+  );
+
   const loadTraces = useCallback(async (projectIdHint?: string | null) => {
     setRefreshingTraces(true);
     try {
@@ -168,16 +202,25 @@ export default function ControlHubScreen() {
       setTraceMessages(msgArrays.flat());
       setTraceTools(toolArrays.flat());
     } catch {
-      // Keep prior trace snapshot if reload fails.
+      // Keep prior snapshot on failure.
     } finally {
       setRefreshingTraces(false);
     }
   }, []);
 
+  const refreshVault = useCallback(async () => {
+    const statuses = await listVaultStatus();
+    const nextMap: Partial<Record<SecretSlot, VaultSlotStatus>> = {};
+    for (const entry of statuses) {
+      nextMap[entry.slot] = entry;
+    }
+    setVaultStatus(nextMap);
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [statuses, savedRouting, project, fallbackRules, servers] = await Promise.all([
+      const [statuses, savedRouting, proj, fallbackRules, servers] = await Promise.all([
         listVaultStatus(),
         settingsRepo.getModelRoutingConfig(),
         projectsRepo.getOrCreateDefaultProject(),
@@ -191,18 +234,20 @@ export default function ControlHubScreen() {
       }
       setVaultStatus(nextMap);
       setRouting(savedRouting);
-      setDefaultProjectId(project.id);
-      setAgentRules(project.agentRules || fallbackRules);
+      setCustomModelDraft(savedRouting.activeModel);
+      setProject(proj);
+      setAgentRules(proj.agentRules || fallbackRules);
       setMcpServers(servers);
-      await loadTraces(project.id);
+      await loadModels(savedRouting.activeProvider, false);
+      await loadTraces(proj.id);
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : 'Could not load local settings.';
-      setFeedback({ text: message, tone: 'error' });
+        error instanceof Error ? error.message : 'Could not load settings.';
+      showFeedback(message, 'error');
     } finally {
       setLoading(false);
     }
-  }, [loadTraces]);
+  }, [loadModels, loadTraces]);
 
   useEffect(() => {
     void loadAll();
@@ -210,25 +255,66 @@ export default function ControlHubScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      if (defaultProjectId) {
-        void loadTraces(defaultProjectId);
+      void Promise.all([
+        refreshVault(),
+        projectsRepo.getOrCreateDefaultProject().then(setProject).catch(() => {}),
+        settingsRepo.getModelRoutingConfig().then((cfg) => {
+          setRouting(cfg);
+          setCustomModelDraft(cfg.activeModel);
+        }).catch(() => {}),
+      ]);
+      if (project?.id) {
+        void loadTraces(project.id);
       }
-    }, [defaultProjectId, loadTraces]),
+    }, [project?.id, loadTraces, refreshVault]),
   );
 
-  const refreshVault = useCallback(async () => {
-    const statuses = await listVaultStatus();
-    const nextMap: Partial<Record<SecretSlot, VaultSlotStatus>> = {};
-    for (const entry of statuses) {
-      nextMap[entry.slot] = entry;
+  const handleSelectProvider = async (providerId: ProviderId) => {
+    void haptics.selection();
+    setProviderDiag(null);
+    const cached = await getCachedModels(providerId);
+    setModels(cached.models);
+    const defaultModel =
+      providerId === 'openrouter'
+        ? AUTO_FREE_MODEL_ID
+        : cached.models[0]?.id ?? '';
+    const updated = await settingsRepo.saveModelRoutingConfig({
+      activeProvider: providerId,
+      activeModel: defaultModel,
+    });
+    setRouting(updated);
+    setCustomModelDraft(defaultModel);
+    if (providerId === 'openrouter') {
+      void loadModels('openrouter', false);
     }
-    setVaultStatus(nextMap);
-  }, []);
+  };
+
+  const handleSelectModel = async (providerId: ProviderId, modelId: string) => {
+    void haptics.selection();
+    setProviderDiag(null);
+    const updated = await settingsRepo.saveModelRoutingConfig({
+      activeProvider: providerId,
+      activeModel: modelId,
+    });
+    setRouting(updated);
+    setCustomModelDraft(modelId);
+    if (providerId !== routing.activeProvider) {
+      await loadModels(providerId, false);
+    }
+  };
+
+  const handleSaveCustomModel = async () => {
+    const trimmed = customModelDraft.trim();
+    if (!trimmed) return;
+    await handleSelectModel(routing.activeProvider, trimmed);
+    setCustomModelOpen(false);
+    showFeedback('Model updated.', 'success');
+  };
 
   const handleSaveSecret = async (slot: SecretSlot, label: string) => {
     const draft = (keyDrafts[slot] ?? '').trim();
     if (!draft && slot !== 'custom') {
-      setFeedback({ text: `Enter a ${label} key before saving.`, tone: 'error' });
+      showFeedback(`Enter a ${label} key first.`, 'error');
       void haptics.warning();
       return;
     }
@@ -237,8 +323,9 @@ export default function ControlHubScreen() {
     setFeedback(null);
     try {
       if (slot === 'custom') {
-        const savedUrl = routing.customBaseUrl.trim();
-        await settingsRepo.saveModelRoutingConfig({ customBaseUrl: savedUrl });
+        await settingsRepo.saveModelRoutingConfig({
+          customBaseUrl: routing.customBaseUrl.trim(),
+        });
       }
       if (draft) {
         await saveSecret(slot, draft);
@@ -246,16 +333,21 @@ export default function ControlHubScreen() {
       }
       await refreshVault();
       void haptics.success();
-      setFeedback({
-        text: draft
-          ? `${label} saved in encrypted vault.`
-          : 'Custom base URL updated.',
-        tone: 'success',
-      });
+
+      if (slot === 'openrouter') {
+        showFeedback(`${label} key saved. Refreshing free models...`, 'success');
+        void loadModels('openrouter', true, draft || undefined);
+      } else {
+        showFeedback(
+          draft ? `${label} saved securely.` : 'Base URL updated.',
+          'success',
+        );
+      }
     } catch (error) {
-      const message = error instanceof Error ? error.message : `Failed to save ${label}.`;
+      const message =
+        error instanceof Error ? error.message : `Failed to save ${label}.`;
       void haptics.warning();
-      setFeedback({ text: message, tone: 'error' });
+      showFeedback(message, 'error');
     } finally {
       setBusySlot(null);
     }
@@ -269,43 +361,14 @@ export default function ControlHubScreen() {
       setKeyDrafts((prev) => ({ ...prev, [slot]: '' }));
       await refreshVault();
       void haptics.medium();
-      setFeedback({ text: `Cleared ${label} from vault.`, tone: 'neutral' });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : `Failed to clear ${label}.`;
-      void haptics.warning();
-      setFeedback({ text: message, tone: 'error' });
-    } finally {
-      setBusySlot(null);
-    }
-  };
-
-  const handleSaveRouting = async () => {
-    if (!routing.activeModel.trim()) {
-      setFeedback({ text: 'Active model cannot be empty.', tone: 'error' });
-      void haptics.warning();
-      return;
-    }
-
-    setSavingRouting(true);
-    setFeedback(null);
-    try {
-      const updated = await settingsRepo.saveModelRoutingConfig({
-        activeProvider: routing.activeProvider,
-        activeModel: routing.activeModel,
-        fallbackProvider: routing.fallbackProvider,
-        fallbackModel: routing.fallbackModel,
-        customBaseUrl: routing.customBaseUrl,
-      });
-      setRouting(updated);
-      void haptics.success();
-      setFeedback({ text: 'Model routing saved to SQLite.', tone: 'success' });
+      showFeedback(`${label} removed.`, 'neutral');
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : 'Failed to save model routing.';
+        error instanceof Error ? error.message : `Failed to remove ${label}.`;
       void haptics.warning();
-      setFeedback({ text: message, tone: 'error' });
+      showFeedback(message, 'error');
     } finally {
-      setSavingRouting(false);
+      setBusySlot(null);
     }
   };
 
@@ -313,20 +376,20 @@ export default function ControlHubScreen() {
     setSavingRules(true);
     setFeedback(null);
     try {
-      const projectId =
-        defaultProjectId ?? (await projectsRepo.getOrCreateDefaultProject()).id;
-      await Promise.all([
-        projectsRepo.updateProject(projectId, { agentRules }),
-        settingsRepo.saveDefaultAgentRules(agentRules),
-      ]);
-      setDefaultProjectId(projectId);
+      const target =
+        project ?? (await projectsRepo.getOrCreateDefaultProject());
+      const updated = await projectsRepo.updateProject(target.id, { agentRules });
+      await settingsRepo.saveDefaultAgentRules(agentRules);
+      if (updated) {
+        setProject(updated);
+      }
       void haptics.success();
-      setFeedback({ text: 'AGENT.md rules saved.', tone: 'success' });
+      showFeedback('Project rules saved.', 'success');
     } catch (error) {
       const message =
-        error instanceof Error ? error.message : 'Failed to save project rules.';
+        error instanceof Error ? error.message : 'Failed to save rules.';
       void haptics.warning();
-      setFeedback({ text: message, tone: 'error' });
+      showFeedback(message, 'error');
     } finally {
       setSavingRules(false);
     }
@@ -350,12 +413,12 @@ export default function ControlHubScreen() {
       setMcpFormOpen(false);
       setMcpServers(await listMcpServers());
       void haptics.success();
-      setFeedback({ text: 'MCP server saved.', tone: 'success' });
+      showFeedback('MCP server added.', 'success');
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Failed to add MCP server.';
       void haptics.warning();
-      setFeedback({ text: message, tone: 'error' });
+      showFeedback(message, 'error');
     } finally {
       setAddingMcp(false);
     }
@@ -375,16 +438,16 @@ export default function ControlHubScreen() {
       setMcpServers(await listMcpServers());
       if (result.ok) {
         void haptics.success();
-        setFeedback({
-          text: `${server.name}: discovered ${result.tools.length} tool(s).`,
-          tone: 'success',
-        });
+        showFeedback(
+          `${server.name}: found ${result.tools.length} tool(s).`,
+          'success',
+        );
       } else {
         void haptics.warning();
-        setFeedback({
-          text: `${server.name}: ${result.error ?? 'Connection failed.'}`,
-          tone: 'error',
-        });
+        showFeedback(
+          `${server.name}: ${result.error ?? 'Connection failed.'}`,
+          'error',
+        );
       }
     } finally {
       setDiscoveringServerId(null);
@@ -395,7 +458,7 @@ export default function ControlHubScreen() {
     void haptics.medium();
     await deleteMcpServer(server.id);
     setMcpServers(await listMcpServers());
-    setFeedback({ text: `Removed MCP server ${server.name}.`, tone: 'neutral' });
+    showFeedback(`Removed ${server.name}.`, 'neutral');
   };
 
   const handleTestProvider = async () => {
@@ -410,7 +473,7 @@ export default function ControlHubScreen() {
       setProviderDiag({
         ok: result.ok,
         message: result.ok
-          ? `${PROVIDER_LABELS[result.provider]} (${result.model}) · ${result.latencyMs}ms`
+          ? `${getModelShortLabel(result.provider, result.model, models)} · ${result.latencyMs}ms`
           : result.message,
       });
       if (result.ok) {
@@ -429,17 +492,16 @@ export default function ControlHubScreen() {
     void haptics.light();
     try {
       const info = await verifyGitHubToken();
-      const scopesText = info.scopes.length > 0 ? ` · scopes: ${info.scopes.join(', ')}` : '';
       setGithubDiag({
         ok: true,
-        message: `Signed in as @${info.login}${scopesText}`,
+        message: `Connected as @${info.login}`,
       });
       void haptics.success();
     } catch (error) {
       setGithubDiag({
         ok: false,
         message:
-          error instanceof Error ? error.message : 'GitHub token check failed.',
+          error instanceof Error ? error.message : 'GitHub check failed.',
       });
       void haptics.warning();
     } finally {
@@ -447,26 +509,32 @@ export default function ControlHubScreen() {
     }
   };
 
-  const savedCount = VAULT_SLOT_META.reduce(
-    (count, meta) => count + (vaultStatus[meta.slot]?.hasKey ? 1 : 0),
-    0,
-  );
+  const activeProvider = routing.activeProvider;
+  const activeKeyStatus = vaultStatus[activeProvider];
+  const hasProviderKey = Boolean(activeKeyStatus?.hasKey);
+  const githubStatus = vaultStatus.github_pat;
+  const hasGitHub = Boolean(githubStatus?.hasKey);
+
+  const quickModels = models.slice(0, 6);
+  const activeModelLabel = getModelShortLabel(activeProvider, routing.activeModel, models);
 
   const headerIndicatorState: LivingIndicatorState =
     feedback?.tone === 'error'
       ? 'error'
-      : busySlot || savingRouting || savingRules || loading
+      : busySlot || savingRules || loading
         ? 'building'
         : 'idle';
 
   const headerIndicatorLabel =
-    busySlot || savingRouting || savingRules
+    busySlot || savingRules
       ? 'Saving'
       : loading
         ? 'Loading'
         : feedback?.tone === 'error'
           ? 'Issue'
-          : 'Vault ready';
+          : hasProviderKey
+            ? 'Ready'
+            : 'Setup';
 
   return (
     <KeyboardAvoidingView
@@ -474,10 +542,7 @@ export default function ControlHubScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       <ScrollView
-        contentContainerStyle={[
-          styles.content,
-          { paddingBottom: bottomClearance },
-        ]}
+        contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
@@ -488,11 +553,6 @@ export default function ControlHubScreen() {
             label={headerIndicatorLabel}
           />
         </View>
-
-        <Text style={typography.bodySecondary}>
-          Keys are encrypted via device Keychain / Keystore. Routing config and
-          AGENT.md rules persist locally in SQLite.
-        </Text>
 
         {feedback ? (
           <Animated.View
@@ -516,386 +576,488 @@ export default function ControlHubScreen() {
           </Animated.View>
         ) : null}
 
-        <ExpandablePill
-          label="Encrypted vault status"
-          status={savedCount > 0 ? 'idle' : 'thinking'}
-          meta={`${savedCount}/${VAULT_SLOT_META.length}`}
-          details={[
-            {
-              id: 'storage',
-              label: 'Key storage',
-              value: Platform.OS === 'web' ? 'Memory (web)' : 'SecureStore',
-            },
-            {
-              id: 'active',
-              label: 'Active provider',
-              value: PROVIDER_LABELS[routing.activeProvider],
-            },
-            {
-              id: 'model',
-              label: 'Active model',
-              value: routing.activeModel || 'unset',
-            },
-          ]}
-        />
-
+        {/* 1. AI Connection */}
         <SurfaceCard
           padding={spacing.md}
           header={
             <View style={styles.sectionHeaderRow}>
               <View style={styles.sectionTitleWrap}>
-                <KeyRound size={16} strokeWidth={1.75} color={colors.textSecondary} />
-                <Text style={typography.heading}>BYOK keys & tokens</Text>
+                <Sparkles size={16} strokeWidth={1.75} color={colors.textSecondary} />
+                <Text style={typography.heading}>AI Connection</Text>
               </View>
-              <Text style={typography.meta}>{`${savedCount}/${VAULT_SLOT_META.length}`}</Text>
+              <View
+                style={[
+                  styles.statusPill,
+                  hasProviderKey ? styles.statusPillSaved : styles.statusPillEmpty,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.statusPillText,
+                    hasProviderKey
+                      ? styles.statusPillTextSaved
+                      : styles.statusPillTextEmpty,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {hasProviderKey
+                    ? activeKeyStatus?.maskedPreview ?? 'Saved'
+                    : 'No key'}
+                </Text>
+              </View>
             </View>
           }
         >
-          <View style={styles.slotList}>
-            {VAULT_SLOT_META.map((meta, idx) => {
-              const status = vaultStatus[meta.slot];
-              const isSaved = Boolean(status?.hasKey);
-              const isExpanded = expandedSlot === meta.slot;
-              const isBusy = busySlot === meta.slot;
-              const isLast = idx === VAULT_SLOT_META.length - 1;
-              const draftValue = keyDrafts[meta.slot] ?? '';
-
-              return (
-                <Animated.View
-                  key={meta.slot}
-                  layout={reducedMotion ? undefined : rowLayoutTransition}
-                  style={[styles.slotItem, !isLast && styles.rowBorder]}
-                >
-                  <Pressable
-                    onPress={() => {
-                      void haptics.selection();
-                      setExpandedSlot(isExpanded ? null : meta.slot);
-                    }}
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded: isExpanded }}
-                    accessibilityLabel={`${meta.label}, ${isSaved ? 'saved' : 'not set'}`}
-                    style={({ pressed }) => [
-                      styles.slotTrigger,
-                      pressed && styles.pressedOpacity,
-                    ]}
-                  >
-                    <View style={styles.slotInfo}>
-                      <Text style={typography.label}>{meta.label}</Text>
-                      <Text style={styles.slotDescription} numberOfLines={1}>
-                        {meta.description}
-                      </Text>
-                    </View>
-
-                    <View style={styles.slotRight}>
-                      <View
+          <View style={styles.formStack}>
+            <View style={styles.fieldGroup}>
+              <Text style={styles.fieldLabel}>Provider</Text>
+              <View style={styles.chipWrap}>
+                {PROVIDER_IDS.map((pid) => {
+                  const selected = activeProvider === pid;
+                  return (
+                    <Pressable
+                      key={pid}
+                      onPress={() => {
+                        void handleSelectProvider(pid);
+                      }}
+                      style={[
+                        styles.chip,
+                        selected && styles.chipActive,
+                      ]}
+                    >
+                      <Text
                         style={[
-                          styles.statusPill,
-                          isSaved ? styles.statusPillSaved : styles.statusPillEmpty,
+                          styles.chipText,
+                          selected && styles.chipTextActive,
+                        ]}
+                      >
+                        {PROVIDER_SHORT_LABELS[pid]}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {activeProvider === 'custom' ? (
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>Endpoint URL</Text>
+                <TextInput
+                  value={routing.customBaseUrl}
+                  onChangeText={(text) =>
+                    setRouting((prev) => ({ ...prev, customBaseUrl: text }))
+                  }
+                  placeholder="https://api.example.com/v1"
+                  placeholderTextColor={colors.textMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="url"
+                  style={styles.input}
+                />
+              </View>
+            ) : null}
+
+            <View style={styles.fieldGroup}>
+              <Text style={styles.fieldLabel}>
+                {hasProviderKey
+                  ? `Replace ${PROVIDER_SHORT_LABELS[activeProvider]} key`
+                  : `${PROVIDER_SHORT_LABELS[activeProvider]} API key`}
+              </Text>
+              <TextInput
+                value={keyDrafts[activeProvider] ?? ''}
+                onChangeText={(text) =>
+                  setKeyDrafts((prev) => ({ ...prev, [activeProvider]: text }))
+                }
+                placeholder={PROVIDER_PLACEHOLDERS[activeProvider]}
+                placeholderTextColor={colors.textMuted}
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                textContentType="password"
+                style={[styles.input, styles.monoInput]}
+              />
+              <View style={styles.inlineActions}>
+                <SpringButton
+                  label="Save key"
+                  variant="primary"
+                  size="sm"
+                  loading={busySlot === activeProvider}
+                  disabled={
+                    busySlot === activeProvider ||
+                    (activeProvider === 'custom'
+                      ? !(keyDrafts.custom ?? '').trim() &&
+                        !routing.customBaseUrl.trim()
+                      : !(keyDrafts[activeProvider] ?? '').trim())
+                  }
+                  onPress={() => {
+                    void handleSaveSecret(
+                      activeProvider,
+                      PROVIDER_SHORT_LABELS[activeProvider],
+                    );
+                  }}
+                />
+                {hasProviderKey ? (
+                  <SpringButton
+                    label="Remove"
+                    variant="danger"
+                    size="sm"
+                    disabled={busySlot === activeProvider}
+                    icon={
+                      <Trash2
+                        size={13}
+                        strokeWidth={1.75}
+                        color={colors.statusError}
+                      />
+                    }
+                    onPress={() => {
+                      void handleClearSecret(
+                        activeProvider,
+                        PROVIDER_SHORT_LABELS[activeProvider],
+                      );
+                    }}
+                  />
+                ) : null}
+              </View>
+            </View>
+
+            <View style={styles.divider} />
+
+            <View style={styles.fieldGroup}>
+              <View style={styles.modelHeaderRow}>
+                <Text style={styles.fieldLabel}>Model</Text>
+                <View style={styles.modelHeaderActions}>
+                  {activeProvider === 'openrouter' ? (
+                    <Pressable
+                      onPress={() => {
+                        void haptics.light();
+                        void loadModels('openrouter', true);
+                      }}
+                      disabled={loadingModels}
+                      style={styles.miniActionBtn}
+                      accessibilityLabel="Refresh free models"
+                    >
+                      {loadingModels ? (
+                        <ActivityIndicator size="small" color={colors.textSecondary} />
+                      ) : (
+                        <RefreshCw
+                          size={13}
+                          strokeWidth={1.8}
+                          color={colors.textSecondary}
+                        />
+                      )}
+                      <Text style={styles.miniActionText}>Refresh</Text>
+                    </Pressable>
+                  ) : null}
+                  {models.length > 0 ? (
+                    <Pressable
+                      onPress={() => {
+                        void haptics.selection();
+                        setModelPickerOpen(true);
+                      }}
+                      style={styles.miniActionBtn}
+                    >
+                      <Text style={styles.miniActionText}>Browse all</Text>
+                      <ChevronDown
+                        size={13}
+                        strokeWidth={1.8}
+                        color={colors.textSecondary}
+                      />
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+
+              <Pressable
+                onPress={() => {
+                  void haptics.selection();
+                  setModelPickerOpen(true);
+                }}
+                style={({ pressed }) => [
+                  styles.selectedModelRow,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <View style={styles.selectedModelCopy}>
+                  <Text style={typography.label} numberOfLines={1}>
+                    {activeModelLabel}
+                  </Text>
+                  <Text style={styles.slotDescription} numberOfLines={1}>
+                    {routing.activeModel === AUTO_FREE_MODEL_ID
+                      ? 'Automatically picks the best free model'
+                      : routing.activeModel || 'Choose a model'}
+                  </Text>
+                </View>
+                <ChevronDown size={15} strokeWidth={1.75} color={colors.textMuted} />
+              </Pressable>
+
+              {quickModels.length > 0 ? (
+                <View style={styles.chipWrap}>
+                  {quickModels.map((item) => {
+                    const selected =
+                      routing.activeModel === item.id ||
+                      (item.id === AUTO_FREE_MODEL_ID && !routing.activeModel.trim());
+                    return (
+                      <Pressable
+                        key={item.id}
+                        onPress={() => {
+                          void handleSelectModel(activeProvider, item.id);
+                        }}
+                        style={[
+                          styles.modelChip,
+                          selected && styles.chipActive,
                         ]}
                       >
                         <Text
                           style={[
-                            styles.statusPillText,
-                            isSaved
-                              ? styles.statusPillTextSaved
-                              : styles.statusPillTextEmpty,
+                            styles.modelChipText,
+                            selected && styles.chipTextActive,
                           ]}
                           numberOfLines={1}
                         >
-                          {isSaved ? (status?.maskedPreview ?? 'Saved') : 'Not set'}
+                          {item.id === AUTO_FREE_MODEL_ID
+                            ? 'Auto (Best Free)'
+                            : item.label}
                         </Text>
-                      </View>
-                      <ChevronDown
-                        size={15}
-                        strokeWidth={1.75}
-                        color={colors.textMuted}
-                        style={
-                          isExpanded ? styles.chevronExpanded : undefined
-                        }
-                      />
-                    </View>
-                  </Pressable>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ) : null}
 
-                  {isExpanded ? (
-                    <Animated.View
-                      entering={
-                        reducedMotion
-                          ? undefined
-                          : FadeIn.duration(motionTiming.fadeFast)
-                      }
-                      exiting={
-                        reducedMotion
-                          ? undefined
-                          : FadeOut.duration(motionTiming.fadeFast)
-                      }
-                      style={styles.slotEditor}
-                    >
-                      {meta.slot === 'custom' ? (
-                        <View style={styles.fieldGroup}>
-                          <Text style={styles.fieldLabel}>Base URL</Text>
-                          <TextInput
-                            value={routing.customBaseUrl}
-                            onChangeText={(text) =>
-                              setRouting((prev) => ({
-                                ...prev,
-                                customBaseUrl: text,
-                              }))
-                            }
-                            placeholder="https://api.example.com/v1"
-                            placeholderTextColor={colors.textMuted}
-                            autoCapitalize="none"
-                            autoCorrect={false}
-                            keyboardType="url"
-                            style={styles.input}
-                          />
-                        </View>
-                      ) : null}
-
-                      <View style={styles.fieldGroup}>
-                        <Text style={styles.fieldLabel}>
-                          {isSaved ? 'Replace key' : 'API key / token'}
-                        </Text>
-                        <TextInput
-                          value={draftValue}
-                          onChangeText={(text) =>
-                            setKeyDrafts((prev) => ({
-                              ...prev,
-                              [meta.slot]: text,
-                            }))
-                          }
-                          placeholder={meta.placeholder}
-                          placeholderTextColor={colors.textMuted}
-                          secureTextEntry
-                          autoCapitalize="none"
-                          autoCorrect={false}
-                          spellCheck={false}
-                          textContentType="password"
-                          style={[styles.input, styles.monoInput]}
-                        />
-                      </View>
-
-                      <View style={styles.editorActions}>
-                        <SpringButton
-                          label="Save"
-                          variant="primary"
-                          size="sm"
-                          loading={isBusy}
-                          disabled={
-                            isBusy ||
-                            (meta.slot === 'custom'
-                              ? !draftValue.trim() && !routing.customBaseUrl.trim()
-                              : !draftValue.trim())
-                          }
-                          onPress={() => {
-                            void handleSaveSecret(meta.slot, meta.label);
-                          }}
-                        />
-                        <SpringButton
-                          label="Clear"
-                          variant="danger"
-                          size="sm"
-                          disabled={isBusy || !isSaved}
-                          icon={
-                            <Trash2
-                              size={13}
-                              strokeWidth={1.75}
-                              color={colors.statusError}
-                            />
-                          }
-                          onPress={() => {
-                            void handleClearSecret(meta.slot, meta.label);
-                          }}
-                        />
-                      </View>
-                    </Animated.View>
-                  ) : null}
-                </Animated.View>
-              );
-            })}
-          </View>
-        </SurfaceCard>
-
-        <SurfaceCard
-          header={<Text style={typography.heading}>Active & fallback model</Text>}
-        >
-          <View style={styles.formStack}>
-            <View style={styles.fieldGroup}>
-              <Text style={styles.fieldLabel}>Active provider</Text>
-              <View style={styles.chipWrap}>
-                {PROVIDER_IDS.map((providerId) => {
-                  const selected = routing.activeProvider === providerId;
-                  return (
-                    <SpringButton
-                      key={providerId}
-                      label={PROVIDER_LABELS[providerId]}
-                      size="sm"
-                      variant={selected ? 'primary' : 'secondary'}
-                      haptic="selection"
-                      onPress={() =>
-                        setRouting((prev) => ({
-                          ...prev,
-                          activeProvider: providerId,
-                        }))
-                      }
-                    />
-                  );
-                })}
-              </View>
-            </View>
-
-            <View style={styles.fieldGroup}>
-              <Text style={styles.fieldLabel}>Active model ID</Text>
-              <TextInput
-                value={routing.activeModel}
-                onChangeText={(text) =>
-                  setRouting((prev) => ({ ...prev, activeModel: text }))
-                }
-                placeholder="anthropic/claude-sonnet-4"
-                placeholderTextColor={colors.textMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={[styles.input, styles.monoInput]}
-              />
-            </View>
-
-            <View style={styles.fieldGroup}>
-              <Text style={styles.fieldLabel}>Fallback provider</Text>
-              <View style={styles.chipWrap}>
-                <SpringButton
-                  label="None"
-                  size="sm"
-                  variant={routing.fallbackProvider === null ? 'primary' : 'secondary'}
-                  haptic="selection"
-                  onPress={() =>
-                    setRouting((prev) => ({
-                      ...prev,
-                      fallbackProvider: null,
-                    }))
-                  }
+              <Pressable
+                onPress={() => {
+                  void haptics.selection();
+                  setCustomModelOpen((prev) => !prev);
+                }}
+                style={styles.customToggle}
+              >
+                <Text style={styles.customToggleText}>Custom model ID</Text>
+                <ChevronDown
+                  size={14}
+                  strokeWidth={1.75}
+                  color={colors.textMuted}
+                  style={customModelOpen ? styles.chevronExpanded : undefined}
                 />
-                {PROVIDER_IDS.map((providerId) => {
-                  const selected = routing.fallbackProvider === providerId;
-                  return (
-                    <SpringButton
-                      key={providerId}
-                      label={PROVIDER_LABELS[providerId]}
-                      size="sm"
-                      variant={selected ? 'primary' : 'secondary'}
-                      haptic="selection"
-                      onPress={() =>
-                        setRouting((prev) => ({
-                          ...prev,
-                          fallbackProvider: providerId,
-                        }))
-                      }
-                    />
-                  );
-                })}
-              </View>
-            </View>
+              </Pressable>
 
-            <View style={styles.fieldGroup}>
-              <Text style={styles.fieldLabel}>Fallback model ID</Text>
-              <TextInput
-                value={routing.fallbackModel}
-                onChangeText={(text) =>
-                  setRouting((prev) => ({ ...prev, fallbackModel: text }))
-                }
-                placeholder="gemini-2.5-pro"
-                placeholderTextColor={colors.textMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={[styles.input, styles.monoInput]}
-              />
+              {customModelOpen || activeProvider === 'custom' ? (
+                <View style={styles.customRow}>
+                  <TextInput
+                    value={customModelDraft}
+                    onChangeText={setCustomModelDraft}
+                    placeholder="vendor/model-name"
+                    placeholderTextColor={colors.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={[styles.input, styles.monoInput, styles.flex1]}
+                  />
+                  <SpringButton
+                    label="Use"
+                    variant="secondary"
+                    size="sm"
+                    disabled={!customModelDraft.trim()}
+                    onPress={() => {
+                      void handleSaveCustomModel();
+                    }}
+                  />
+                </View>
+              ) : null}
             </View>
-
-            <SpringButton
-              label="Save routing"
-              variant="primary"
-              fullWidth
-              loading={savingRouting}
-              onPress={() => {
-                void handleSaveRouting();
-              }}
-            />
           </View>
         </SurfaceCard>
 
+        {/* 2. GitHub */}
         <SurfaceCard
-          header={
-            <View style={styles.sectionTitleStack}>
-              <Text style={typography.heading}>Project rules (AGENT.md)</Text>
-              <Text style={typography.caption}>
-                Stored on the default workspace and injected into agent prompts in
-                Step 4.
-              </Text>
-            </View>
-          }
-        >
-          <View style={styles.formStack}>
-            <TextInput
-              value={agentRules}
-              onChangeText={setAgentRules}
-              placeholder={'# Workspace rules\n- Prefer TypeScript strict types\n- Keep diffs minimal'}
-              placeholderTextColor={colors.textMuted}
-              multiline
-              textAlignVertical="top"
-              autoCapitalize="none"
-              autoCorrect={false}
-              style={[styles.input, styles.rulesInput]}
-            />
-            <SpringButton
-              label="Save rules"
-              variant="secondary"
-              fullWidth
-              loading={savingRules}
-              onPress={() => {
-                void handleSaveRules();
-              }}
-            />
-          </View>
-        </SurfaceCard>
-
-        <SurfaceCard
+          padding={spacing.md}
           header={
             <View style={styles.sectionHeaderRow}>
               <View style={styles.sectionTitleWrap}>
-                <Plug size={16} strokeWidth={1.75} color={colors.textSecondary} />
-                <Text style={typography.heading}>MCP servers</Text>
+                <FolderGit2 size={16} strokeWidth={1.75} color={colors.textSecondary} />
+                <Text style={typography.heading}>GitHub</Text>
               </View>
-              <SpringButton
-                label={mcpFormOpen ? 'Close' : 'Add'}
-                size="sm"
-                variant="secondary"
-                icon={
-                  mcpFormOpen ? undefined : (
-                    <Plus size={13} strokeWidth={1.75} color={colors.textPrimary} />
-                  )
-                }
-                onPress={() => {
-                  void haptics.selection();
-                  setMcpFormOpen((prev) => !prev);
-                }}
-              />
+              <View
+                style={[
+                  styles.statusPill,
+                  hasGitHub ? styles.statusPillSaved : styles.statusPillEmpty,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.statusPillText,
+                    hasGitHub
+                      ? styles.statusPillTextSaved
+                      : styles.statusPillTextEmpty,
+                  ]}
+                  numberOfLines={1}
+                >
+                  {hasGitHub ? githubStatus?.maskedPreview ?? 'Saved' : 'Not linked'}
+                </Text>
+              </View>
             </View>
           }
         >
           <View style={styles.formStack}>
-            {mcpFormOpen ? (
-              <View style={styles.mcpFormBox}>
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.fieldLabel}>Server name</Text>
+            <View style={styles.fieldGroup}>
+              <Text style={styles.fieldLabel}>
+                {hasGitHub ? 'Replace access token' : 'Personal access token'}
+              </Text>
+              <TextInput
+                value={keyDrafts.github_pat ?? ''}
+                onChangeText={(text) =>
+                  setKeyDrafts((prev) => ({ ...prev, github_pat: text }))
+                }
+                placeholder="ghp_... or github_pat_..."
+                placeholderTextColor={colors.textMuted}
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                textContentType="password"
+                style={[styles.input, styles.monoInput]}
+              />
+              <View style={styles.inlineActions}>
+                <SpringButton
+                  label="Save token"
+                  variant="primary"
+                  size="sm"
+                  loading={busySlot === 'github_pat'}
+                  disabled={
+                    busySlot === 'github_pat' || !(keyDrafts.github_pat ?? '').trim()
+                  }
+                  onPress={() => {
+                    void handleSaveSecret('github_pat', 'GitHub token');
+                  }}
+                />
+                {hasGitHub ? (
+                  <SpringButton
+                    label="Remove"
+                    variant="danger"
+                    size="sm"
+                    disabled={busySlot === 'github_pat'}
+                    icon={
+                      <Trash2
+                        size={13}
+                        strokeWidth={1.75}
+                        color={colors.statusError}
+                      />
+                    }
+                    onPress={() => {
+                      void handleClearSecret('github_pat', 'GitHub token');
+                    }}
+                  />
+                ) : null}
+              </View>
+            </View>
+
+            <View style={styles.repoStatusRow}>
+              <View style={styles.repoStatusCopy}>
+                <Text style={styles.fieldLabel}>Connected repo</Text>
+                <Text style={typography.label} numberOfLines={1}>
+                  {project?.repoFullName ?? 'None selected'}
+                </Text>
+              </View>
+              <SpringButton
+                label="Files"
+                variant="secondary"
+                size="sm"
+                iconPosition="right"
+                icon={
+                  <ArrowUpRight
+                    size={13}
+                    strokeWidth={1.75}
+                    color={colors.textPrimary}
+                  />
+                }
+                onPress={() => router.navigate('/workspace')}
+              />
+            </View>
+          </View>
+        </SurfaceCard>
+
+        {/* 3. Advanced (collapsed by default) */}
+        <SurfaceCard
+          collapsible
+          defaultExpanded={false}
+          padding={spacing.md}
+          toggleAccessibilityLabel="Toggle advanced settings"
+          header={
+            <View style={styles.sectionHeaderRow}>
+              <View style={styles.sectionTitleWrap}>
+                <SlidersHorizontal
+                  size={16}
+                  strokeWidth={1.75}
+                  color={colors.textSecondary}
+                />
+                <Text style={typography.heading}>Advanced</Text>
+              </View>
+              <Text style={typography.meta}>Rules · MCP · Diagnostics</Text>
+            </View>
+          }
+        >
+          <View style={styles.advancedStack}>
+            {/* Project rules */}
+            <View style={styles.advancedBlock}>
+              <View style={styles.sectionTitleWrap}>
+                <KeyRound size={14} strokeWidth={1.75} color={colors.textMuted} />
+                <Text style={typography.label}>Project rules</Text>
+              </View>
+              <TextInput
+                value={agentRules}
+                onChangeText={setAgentRules}
+                placeholder={'# Workspace rules\n- Prefer clean minimal diffs'}
+                placeholderTextColor={colors.textMuted}
+                multiline
+                textAlignVertical="top"
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[styles.input, styles.rulesInput]}
+              />
+              <SpringButton
+                label="Save rules"
+                variant="secondary"
+                size="sm"
+                loading={savingRules}
+                onPress={() => {
+                  void handleSaveRules();
+                }}
+              />
+            </View>
+
+            <View style={styles.divider} />
+
+            {/* MCP servers */}
+            <View style={styles.advancedBlock}>
+              <View style={styles.sectionHeaderRow}>
+                <View style={styles.sectionTitleWrap}>
+                  <Plug size={14} strokeWidth={1.75} color={colors.textMuted} />
+                  <Text style={typography.label}>MCP servers</Text>
+                </View>
+                <SpringButton
+                  label={mcpFormOpen ? 'Close' : 'Add'}
+                  size="sm"
+                  variant="secondary"
+                  icon={
+                    mcpFormOpen ? undefined : (
+                      <Plus size={13} strokeWidth={1.75} color={colors.textPrimary} />
+                    )
+                  }
+                  onPress={() => {
+                    void haptics.selection();
+                    setMcpFormOpen((prev) => !prev);
+                  }}
+                />
+              </View>
+
+              {mcpFormOpen ? (
+                <View style={styles.mcpFormBox}>
                   <TextInput
                     value={mcpName}
                     onChangeText={setMcpName}
-                    placeholder="Vercel MCP"
+                    placeholder="Server name"
                     placeholderTextColor={colors.textMuted}
                     style={styles.input}
                   />
-                </View>
-
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.fieldLabel}>Endpoint URL</Text>
                   <TextInput
                     value={mcpUrl}
                     onChangeText={setMcpUrl}
@@ -906,140 +1068,101 @@ export default function ControlHubScreen() {
                     keyboardType="url"
                     style={[styles.input, styles.monoInput]}
                   />
-                </View>
-
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.fieldLabel}>Transport</Text>
                   <View style={styles.chipWrap}>
                     {(['http', 'sse'] as const).map((t) => (
-                      <SpringButton
+                      <Pressable
                         key={t}
-                        label={t.toUpperCase()}
-                        size="sm"
-                        variant={mcpTransport === t ? 'primary' : 'secondary'}
-                        haptic="selection"
                         onPress={() => setMcpTransport(t)}
-                      />
+                        style={[
+                          styles.chip,
+                          mcpTransport === t && styles.chipActive,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.chipText,
+                            mcpTransport === t && styles.chipTextActive,
+                          ]}
+                        >
+                          {t.toUpperCase()}
+                        </Text>
+                      </Pressable>
                     ))}
                   </View>
-                </View>
-
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.fieldLabel}>
-                    Auth header name (optional)
-                  </Text>
                   <TextInput
                     value={mcpAuthHeader}
                     onChangeText={setMcpAuthHeader}
-                    placeholder="Authorization"
+                    placeholder="Auth header (optional)"
                     placeholderTextColor={colors.textMuted}
                     autoCapitalize="none"
                     autoCorrect={false}
                     style={[styles.input, styles.monoInput]}
                   />
-                </View>
-
-                <View style={styles.fieldGroup}>
-                  <Text style={styles.fieldLabel}>
-                    Auth token (stored in SecureStore)
-                  </Text>
                   <TextInput
                     value={mcpAuthToken}
                     onChangeText={setMcpAuthToken}
-                    placeholder="Optional bearer token or API key"
+                    placeholder="Auth token (optional)"
                     placeholderTextColor={colors.textMuted}
                     secureTextEntry
                     autoCapitalize="none"
                     autoCorrect={false}
                     style={[styles.input, styles.monoInput]}
                   />
+                  <SpringButton
+                    label="Add server"
+                    variant="primary"
+                    size="sm"
+                    fullWidth
+                    loading={addingMcp}
+                    disabled={!mcpName.trim() || !mcpUrl.trim()}
+                    onPress={() => {
+                      void handleAddMcpServer();
+                    }}
+                  />
                 </View>
+              ) : null}
 
-                <SpringButton
-                  label="Add server"
-                  variant="primary"
-                  size="sm"
-                  fullWidth
-                  loading={addingMcp}
-                  disabled={!mcpName.trim() || !mcpUrl.trim()}
-                  onPress={() => {
-                    void handleAddMcpServer();
-                  }}
-                />
-              </View>
-            ) : null}
-
-            {mcpServers.length === 0 ? (
-              <Text style={typography.bodySecondary}>
-                No remote MCP servers configured. Add an HTTP or SSE endpoint to
-                discover external tools.
-              </Text>
-            ) : (
-              <View style={styles.slotList}>
-                {mcpServers.map((server, idx) => {
-                  const isDiscovering = discoveringServerId === server.id;
-                  const isLast = idx === mcpServers.length - 1;
-                  return (
+              {mcpServers.length === 0 ? (
+                <Text style={styles.slotDescription}>No MCP servers added.</Text>
+              ) : (
+                <View style={styles.mcpList}>
+                  {mcpServers.map((server, idx) => (
                     <View
                       key={server.id}
-                      style={[styles.mcpServerItem, !isLast && styles.rowBorder]}
+                      style={[
+                        styles.mcpServerItem,
+                        idx < mcpServers.length - 1 && styles.rowBorder,
+                      ]}
                     >
                       <View style={styles.mcpServerHeader}>
-                        <View style={styles.slotInfo}>
+                        <View style={styles.flex1}>
                           <Text style={typography.label} numberOfLines={1}>
                             {server.name}
                           </Text>
                           <Text style={styles.slotDescription} numberOfLines={1}>
-                            {`${server.transport.toUpperCase()} · ${server.url}`}
+                            {server.url}
                           </Text>
                         </View>
-                        <View
-                          style={[
-                            styles.statusPill,
-                            server.lastError
-                              ? styles.mcpPillError
-                              : typeof server.lastToolCount === 'number'
-                                ? styles.statusPillSaved
-                                : styles.statusPillEmpty,
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.statusPillText,
-                              server.lastError
-                                ? { color: colors.statusError }
-                                : typeof server.lastToolCount === 'number'
-                                  ? styles.statusPillTextSaved
-                                  : styles.statusPillTextEmpty,
-                            ]}
-                          >
-                            {server.lastError
-                              ? 'Error'
-                              : typeof server.lastToolCount === 'number'
-                                ? `${server.lastToolCount} tools`
-                                : 'Untested'}
-                          </Text>
-                        </View>
-                      </View>
-
-                      {server.lastError ? (
-                        <Text style={styles.mcpErrorText} numberOfLines={2}>
-                          {server.lastError}
+                        <Text style={typography.meta}>
+                          {server.lastError
+                            ? 'Error'
+                            : typeof server.lastToolCount === 'number'
+                              ? `${server.lastToolCount} tools`
+                              : 'Ready'}
                         </Text>
-                      ) : null}
-
-                      <View style={styles.editorActions}>
+                      </View>
+                      <View style={styles.inlineActions}>
                         <SpringButton
-                          label="Discover Tools"
+                          label="Discover"
                           variant="secondary"
                           size="sm"
-                          loading={isDiscovering}
+                          loading={discoveringServerId === server.id}
                           onPress={() => {
                             void handleDiscoverMcp(server);
                           }}
                         />
                         <SpringButton
-                          label={server.enabled ? 'Enabled' : 'Disabled'}
+                          label={server.enabled ? 'On' : 'Off'}
                           variant={server.enabled ? 'primary' : 'ghost'}
                           size="sm"
                           onPress={() => {
@@ -1056,54 +1179,46 @@ export default function ControlHubScreen() {
                         />
                       </View>
                     </View>
-                  );
-                })}
-              </View>
-            )}
-          </View>
-        </SurfaceCard>
+                  ))}
+                </View>
+              )}
+            </View>
 
-        <SurfaceCard
-          header={
-            <View style={styles.sectionHeaderRow}>
+            <View style={styles.divider} />
+
+            {/* Diagnostics */}
+            <View style={styles.advancedBlock}>
               <View style={styles.sectionTitleWrap}>
-                <Stethoscope
-                  size={16}
-                  strokeWidth={1.75}
-                  color={colors.textSecondary}
-                />
-                <Text style={typography.heading}>Diagnostics</Text>
+                <Stethoscope size={14} strokeWidth={1.75} color={colors.textMuted} />
+                <Text style={typography.label}>Diagnostics</Text>
               </View>
-              <Text style={typography.meta}>{`DB v${SCHEMA_VERSION}`}</Text>
-            </View>
-          }
-        >
-          <View style={styles.formStack}>
-            <View style={styles.diagSummaryRow}>
-              <Text style={styles.diagMeta}>
-                {`Vault: ${savedCount}/${VAULT_SLOT_META.length} keys`}
-              </Text>
-              <Text style={styles.diagMeta}>
-                {`MCP: ${mcpServers.filter((s) => s.enabled).length} enabled`}
-              </Text>
-            </View>
 
-            <View style={styles.diagItem}>
-              <SpringButton
-                label={`Test ${PROVIDER_LABELS[routing.activeProvider]}`}
-                variant="secondary"
-                size="sm"
-                fullWidth
-                loading={testingProvider}
-                onPress={() => {
-                  void handleTestProvider();
-                }}
-              />
+              <View style={styles.inlineActions}>
+                <SpringButton
+                  label={`Test ${PROVIDER_SHORT_LABELS[activeProvider]}`}
+                  variant="secondary"
+                  size="sm"
+                  loading={testingProvider}
+                  onPress={() => {
+                    void handleTestProvider();
+                  }}
+                />
+                <SpringButton
+                  label="Test GitHub"
+                  variant="secondary"
+                  size="sm"
+                  loading={testingGitHub}
+                  onPress={() => {
+                    void handleTestGitHub();
+                  }}
+                />
+              </View>
+
               {providerDiag ? (
                 <View style={styles.diagResult}>
                   <LivingIndicator
                     state={providerDiag.ok ? 'idle' : 'error'}
-                    label={providerDiag.ok ? 'Pass' : 'Failed'}
+                    label={providerDiag.ok ? 'AI OK' : 'AI Failed'}
                   />
                   <Text
                     style={[
@@ -1117,24 +1232,12 @@ export default function ControlHubScreen() {
                   </Text>
                 </View>
               ) : null}
-            </View>
 
-            <View style={styles.diagItem}>
-              <SpringButton
-                label="Test GitHub token"
-                variant="secondary"
-                size="sm"
-                fullWidth
-                loading={testingGitHub}
-                onPress={() => {
-                  void handleTestGitHub();
-                }}
-              />
               {githubDiag ? (
                 <View style={styles.diagResult}>
                   <LivingIndicator
                     state={githubDiag.ok ? 'idle' : 'error'}
-                    label={githubDiag.ok ? 'Pass' : 'Failed'}
+                    label={githubDiag.ok ? 'GitHub OK' : 'GitHub Failed'}
                   />
                   <Text
                     style={[
@@ -1149,84 +1252,31 @@ export default function ControlHubScreen() {
                 </View>
               ) : null}
             </View>
+
+            <View style={styles.divider} />
+
+            {/* Usage & traces */}
+            <TraceInspector
+              messages={traceMessages}
+              toolCalls={traceTools}
+              refreshing={refreshingTraces}
+              onRefresh={() => {
+                void loadTraces(project?.id);
+              }}
+            />
           </View>
-        </SurfaceCard>
-
-        <TraceInspector
-          messages={traceMessages}
-          toolCalls={traceTools}
-          refreshing={refreshingTraces}
-          onRefresh={() => {
-            void loadTraces(defaultProjectId);
-          }}
-        />
-
-        <SurfaceCard
-          collapsible
-          defaultExpanded={false}
-          toggleAccessibilityLabel="Toggle setup guide"
-          header={<Text style={typography.heading}>Setup guide</Text>}
-        >
-          <View style={styles.guideList}>
-            <Text style={typography.caption}>
-              1. OpenRouter / Gemini: generate a free-tier API key at
-              openrouter.ai/keys or aistudio.google.com/apikey and save it under
-              BYOK keys above.
-            </Text>
-            <Text style={typography.caption}>
-              2. GitHub PAT: create a fine-grained token with Contents (Read &
-              Write), Actions (Read), and Metadata (Read).
-            </Text>
-            <Text style={typography.caption}>
-              3. Verify both connections using Diagnostics above, then pick a
-              repository inside the Files tab.
-            </Text>
-          </View>
-        </SurfaceCard>
-
-        <SurfaceCard
-          collapsible
-          defaultExpanded={false}
-          toggleAccessibilityLabel="Toggle design system tokens"
-          header={<Text style={typography.heading}>Design tokens</Text>}
-        >
-          <View style={styles.swatchGrid}>
-            {SWATCHES.map((swatch) => (
-              <View key={swatch.name} style={styles.swatchItem}>
-                <View
-                  style={[styles.swatchDot, { backgroundColor: swatch.hex }]}
-                />
-                <View style={styles.swatchMeta}>
-                  <Text style={typography.caption}>{swatch.name}</Text>
-                  <Text style={styles.hex}>{swatch.hex}</Text>
-                </View>
-              </View>
-            ))}
-          </View>
-        </SurfaceCard>
-
-        <SurfaceCard
-          collapsible
-          defaultExpanded={false}
-          toggleAccessibilityLabel="Toggle calibrated spring presets"
-          header={<Text style={typography.heading}>Spring presets</Text>}
-        >
-          {SPRINGS.map(([name, cfg], idx) => (
-            <View
-              key={name}
-              style={[
-                styles.row,
-                idx < SPRINGS.length - 1 && styles.rowBorder,
-              ]}
-            >
-              <Text style={styles.presetName}>{name}</Text>
-              <Text style={styles.presetSpec}>
-                {`m:${cfg.mass} k:${cfg.stiffness} c:${cfg.damping}`}
-              </Text>
-            </View>
-          ))}
         </SurfaceCard>
       </ScrollView>
+
+      <ModelPickerSheet
+        visible={modelPickerOpen}
+        activeProvider={activeProvider}
+        activeModel={routing.activeModel}
+        onClose={() => setModelPickerOpen(false)}
+        onSelect={(providerId, modelId) => {
+          void handleSelectModel(providerId, modelId);
+        }}
+      />
     </KeyboardAvoidingView>
   );
 }
@@ -1238,14 +1288,16 @@ const styles = StyleSheet.create({
   },
   content: {
     paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.xl,
-    gap: spacing.lg,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.xxxl,
+    gap: spacing.md,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.md,
+    marginBottom: spacing.xs,
   },
   feedbackBar: {
     borderRadius: radii.md,
@@ -1279,46 +1331,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: spacing.sm,
   },
-  sectionTitleStack: {
-    gap: 2,
-  },
-  slotList: {
-    gap: 0,
-  },
-  slotItem: {
-    overflow: 'hidden',
-  },
-  slotTrigger: {
-    minHeight: 56,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: spacing.sm,
-    gap: spacing.md,
-  },
-  pressedOpacity: {
-    opacity: 0.78,
-  },
-  slotInfo: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  slotDescription: {
-    ...typography.caption,
-    color: colors.textMuted,
-  },
-  slotRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
   statusPill: {
     borderRadius: radii.full,
     borderWidth: layout.borderWidth,
     paddingHorizontal: spacing.sm,
     paddingVertical: 3,
-    maxWidth: 120,
+    maxWidth: 130,
   },
   statusPillSaved: {
     borderColor: 'rgba(52, 211, 153, 0.3)',
@@ -1332,6 +1350,7 @@ const styles = StyleSheet.create({
     ...typography.codeSmall,
     fontSize: 11,
     lineHeight: 14,
+    includeFontPadding: false,
   },
   statusPillTextSaved: {
     color: colors.statusSuccess,
@@ -1339,29 +1358,59 @@ const styles = StyleSheet.create({
   statusPillTextEmpty: {
     color: colors.textMuted,
   },
-  chevronExpanded: {
-    transform: [{ rotate: '180deg' }],
-  },
-  slotEditor: {
-    paddingBottom: spacing.md,
-    paddingTop: spacing.xs,
-    gap: spacing.md,
-  },
-  editorActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
   formStack: {
     gap: spacing.md,
   },
   fieldGroup: {
-    gap: spacing.xs,
+    gap: spacing.xs + 2,
   },
   fieldLabel: {
     ...typography.caption,
     color: colors.textSecondary,
     fontWeight: '500',
+  },
+  chipWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.xs + 2,
+  },
+  chip: {
+    paddingHorizontal: spacing.md,
+    paddingVertical: 7,
+    borderRadius: radii.full,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+  },
+  chipActive: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  chipText: {
+    ...typography.caption,
+    fontWeight: '500',
+    color: colors.textSecondary,
+    includeFontPadding: false,
+  },
+  chipTextActive: {
+    color: colors.accentInk,
+    fontWeight: '600',
+  },
+  modelChip: {
+    maxWidth: '100%',
+    paddingHorizontal: spacing.md - 2,
+    paddingVertical: 6,
+    borderRadius: radii.full,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.border,
+    backgroundColor: colors.bg,
+  },
+  modelChipText: {
+    ...typography.caption,
+    fontSize: 12,
+    fontWeight: '500',
+    color: colors.textSecondary,
+    includeFontPadding: false,
   },
   input: {
     minHeight: layout.minTouchTarget,
@@ -1381,24 +1430,124 @@ const styles = StyleSheet.create({
   rulesInput: {
     ...typography.codeSmall,
     color: colors.textPrimary,
-    minHeight: 128,
+    minHeight: 112,
     paddingTop: spacing.md,
   },
-  chipWrap: {
+  inlineActions: {
     flexDirection: 'row',
+    alignItems: 'center',
     flexWrap: 'wrap',
     gap: spacing.sm,
   },
-  mcpFormBox: {
+  divider: {
+    height: layout.borderWidth,
+    backgroundColor: colors.border,
+  },
+  modelHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  modelHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: spacing.md,
+  },
+  miniActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 2,
+  },
+  miniActionText: {
+    ...typography.caption,
+    color: colors.textSecondary,
+    fontWeight: '500',
+    includeFontPadding: false,
+  },
+  selectedModelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    minHeight: layout.minTouchTarget + 4,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: layout.borderWidth,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.bg,
+  },
+  selectedModelCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  slotDescription: {
+    ...typography.caption,
+    fontSize: 12,
+    color: colors.textMuted,
+  },
+  pressed: {
+    opacity: 0.72,
+  },
+  customToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: spacing.xs,
+  },
+  customToggleText: {
+    ...typography.caption,
+    color: colors.textMuted,
+    fontWeight: '500',
+  },
+  chevronExpanded: {
+    transform: [{ rotate: '180deg' }],
+  },
+  customRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  flex1: {
+    flex: 1,
+    minWidth: 0,
+  },
+  repoStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingTop: spacing.xs,
+    borderTopWidth: layout.borderWidth,
+    borderTopColor: colors.border,
+  },
+  repoStatusCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  advancedStack: {
+    gap: spacing.md,
+  },
+  advancedBlock: {
+    gap: spacing.sm,
+  },
+  mcpFormBox: {
+    gap: spacing.sm,
     padding: spacing.md,
     borderRadius: radii.md,
     borderWidth: layout.borderWidth,
     borderColor: colors.border,
     backgroundColor: colors.bg,
   },
+  mcpList: {
+    gap: 0,
+  },
   mcpServerItem: {
-    paddingVertical: spacing.md,
+    paddingVertical: spacing.sm,
     gap: spacing.sm,
   },
   mcpServerHeader: {
@@ -1407,83 +1556,18 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: spacing.sm,
   },
-  mcpPillError: {
-    borderColor: 'rgba(248, 113, 113, 0.34)',
-    backgroundColor: colors.statusErrorSubtle,
-  },
-  mcpErrorText: {
-    ...typography.caption,
-    color: colors.statusError,
-  },
-  diagSummaryRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: spacing.xs,
-    borderBottomWidth: layout.borderWidth,
-    borderBottomColor: colors.border,
-  },
-  diagMeta: {
-    ...typography.codeSmall,
-    color: colors.textSecondary,
-  },
-  diagItem: {
-    gap: spacing.xs,
-  },
-  diagResult: {
-    gap: 4,
-    paddingHorizontal: spacing.xs,
-  },
-  diagResultText: {
-    ...typography.caption,
-  },
-  guideList: {
-    gap: spacing.sm,
-  },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: spacing.md,
-    gap: spacing.md,
-  },
   rowBorder: {
     borderBottomWidth: layout.borderWidth,
     borderBottomColor: colors.border,
   },
-  swatchGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.md,
-  },
-  swatchItem: {
+  diagResult: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    minWidth: '44%',
+    paddingTop: spacing.xs,
   },
-  swatchDot: {
-    width: 24,
-    height: 24,
-    borderRadius: radii.sm,
-    borderWidth: layout.borderWidth,
-    borderColor: colors.borderStrong,
-  },
-  swatchMeta: {
-    gap: 1,
-  },
-  hex: {
-    ...typography.codeSmall,
-    fontSize: 11,
-    lineHeight: 14,
-    color: colors.textMuted,
-  },
-  presetName: {
-    ...typography.codeSmall,
-    color: colors.textPrimary,
-  },
-  presetSpec: {
-    ...typography.codeSmall,
-    color: colors.textMuted,
+  diagResultText: {
+    ...typography.caption,
+    flex: 1,
   },
 });

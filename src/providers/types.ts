@@ -72,7 +72,7 @@ export const PROVIDER_DEFAULTS: Record<ProviderId, ProviderDefaults> = {
     id: 'openrouter',
     displayName: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
-    defaultModel: 'deepseek/deepseek-chat:free',
+    defaultModel: 'auto:free',
     requiresApiKey: true,
   },
   gemini: {

@@ -74,9 +74,6 @@ export default function PreviewScreen() {
   const frameScale = useSharedValue(1);
   const framePadding = useSharedValue(0);
 
-  const bottomClearance =
-    layout.bottomNavHeight + Math.max(insets.bottom, spacing.sm) + spacing.md;
-
   useFocusEffect(
     useCallback(() => {
       let alive = true;
@@ -183,7 +180,7 @@ export default function PreviewScreen() {
     <View
       style={[
         styles.screen,
-        { paddingTop: insets.top, paddingBottom: bottomClearance },
+        { paddingTop: insets.top, paddingBottom: spacing.md },
       ]}
     >
       <View style={styles.header}>
@@ -296,16 +293,15 @@ export default function PreviewScreen() {
 
       <Animated.View style={[styles.viewportOuter, frameAnimStyle]}>
         {!activeUrl ? (
-          <SurfaceCard style={styles.emptyFrame}>
+          <SurfaceCard style={styles.emptyFrame} padding={spacing.md}>
             <View style={styles.emptyViewport}>
-              <Smartphone size={28} strokeWidth={1.5} color={colors.textMuted} />
-              <Text style={styles.emptyTitle}>No preview URL set</Text>
+              <Smartphone size={26} strokeWidth={1.5} color={colors.textMuted} />
+              <Text style={styles.emptyTitle}>No preview yet</Text>
               <Text style={styles.emptyCopy}>
-                Paste a deployed Vercel, Netlify, or preview link above to inspect
-                it live on device.
+                Paste a URL above to preview it live.
               </Text>
               <SpringButton
-                label="Return to Canvas"
+                label="Back to Canvas"
                 variant="secondary"
                 size="sm"
                 icon={<ArrowLeft size={14} strokeWidth={1.75} color={colors.textPrimary} />}
@@ -394,7 +390,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: colors.bg,
     paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.xl,
+    paddingTop: spacing.lg,
     gap: spacing.md,
   },
   header: {

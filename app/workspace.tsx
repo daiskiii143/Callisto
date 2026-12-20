@@ -57,8 +57,6 @@ function mapCiIndicator(run: CiWorkflowRun | null): {
 export default function WorkspaceScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const bottomClearance =
-    layout.bottomNavHeight + Math.max(insets.bottom, spacing.sm) + spacing.xxxl;
 
   const [hasPat, setHasPat] = useState<boolean>(false);
   const [project, setProject] = useState<ProjectRecord | null>(null);
@@ -247,10 +245,7 @@ export default function WorkspaceScreen() {
   return (
     <View style={[styles.screen, { paddingTop: insets.top }]}>
       <ScrollView
-        contentContainerStyle={[
-          styles.content,
-          { paddingBottom: bottomClearance },
-        ]}
+        contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
@@ -260,16 +255,15 @@ export default function WorkspaceScreen() {
         </View>
 
         {!hasPat ? (
-          <SurfaceCard elevated>
+          <SurfaceCard elevated padding={spacing.md}>
             <View style={styles.emptyBlock}>
-              <FolderGit2 size={24} strokeWidth={1.6} color={colors.textMuted} />
+              <FolderGit2 size={22} strokeWidth={1.6} color={colors.textMuted} />
               <Text style={typography.heading}>Connect GitHub</Text>
               <Text style={[typography.bodySecondary, styles.centerText]}>
-                Save a GitHub PAT in Control Hub to browse repository trees, inspect
-                diffs, and commit atomically.
+                Add a GitHub token in Control to browse your repos.
               </Text>
               <SpringButton
-                label="Open Control Hub"
+                label="Add token"
                 variant="primary"
                 size="sm"
                 iconPosition="right"
@@ -362,6 +356,7 @@ export default function WorkspaceScreen() {
               <SurfaceCard
                 collapsible
                 defaultExpanded
+                padding={spacing.md}
                 toggleAccessibilityLabel="Toggle repository file tree"
                 header={
                   <View style={styles.cardHeaderInline}>
@@ -480,19 +475,19 @@ export default function WorkspaceScreen() {
 
             <SurfaceCard
               collapsible
+              padding={spacing.md}
               defaultExpanded={stagedPatches.length > 0}
-              toggleAccessibilityLabel="Toggle unified diff viewer"
+              toggleAccessibilityLabel="Toggle staged changes"
               header={
                 <View style={styles.cardHeaderInline}>
-                  <Text style={typography.heading}>Unified diff</Text>
+                  <Text style={typography.heading}>Changes</Text>
                   <Text style={typography.meta}>{`${stagedPatches.length} staged`}</Text>
                 </View>
               }
             >
               {stagedPatches.length === 0 ? (
-                <Text style={typography.bodySecondary}>
-                  No staged patches yet. Proposed multi-file edits from the agent
-                  harness render here for review before atomic commit.
+                <Text style={typography.caption}>
+                  No staged changes yet.
                 </Text>
               ) : (
                 <View style={styles.diffStack}>
@@ -548,8 +543,9 @@ const styles = StyleSheet.create({
   },
   content: {
     paddingHorizontal: layout.screenPaddingX,
-    paddingTop: spacing.xl,
-    gap: spacing.lg,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.xxxl,
+    gap: spacing.md,
   },
   header: {
     flexDirection: 'row',

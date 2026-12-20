@@ -28,8 +28,9 @@ export const colors = {
   statusError: '#F87171',
   statusErrorSubtle: 'rgba(248, 113, 113, 0.12)',
 
-  // Subtle surface backdrop for floating bars
-  overlay: 'rgba(18, 18, 21, 0.94)',
+  // Solid obsidian backdrop for docked navigation & bars
+  navBg: '#111114',
+  overlay: '#111114',
 } as const;
 
 export const spacing = {
@@ -135,8 +136,8 @@ export const layout = {
   borderWidth: 1,
   minTouchTarget: 44,
   screenPaddingX: spacing.lg,
-  bottomNavHeight: 60,
-  bottomNavMarginBottom: spacing.sm,
+  bottomNavHeight: 58,
+  bottomNavMarginBottom: 0,
 } as const;
 
 export type ThemeColors = typeof colors;

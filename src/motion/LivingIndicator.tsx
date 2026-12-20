@@ -212,7 +212,13 @@ export function LivingIndicator({
           : undefined
       }
     >
-      <View style={styles.visualSlot}>
+      <View
+        style={[
+          styles.visualSlot,
+          state === 'thinking' && styles.visualSlotThinking,
+          state === 'building' && styles.visualSlotBuilding,
+        ]}
+      >
         {state === 'idle' && (
           <Animated.View
             style={[styles.dot, { backgroundColor: resolvedColor }, idleDotStyle]}
@@ -280,17 +286,27 @@ const styles = StyleSheet.create({
   container: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
+    justifyContent: 'center',
+    alignSelf: 'center',
+    flexShrink: 0,
+    gap: spacing.xs + 2,
   },
   visualSlot: {
+    width: 14,
     height: 16,
-    minWidth: 16,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
+  },
+  visualSlotThinking: {
+    width: 28,
+  },
+  visualSlotBuilding: {
+    width: TRACK_WIDTH,
   },
   dot: {
-    width: 8,
-    height: 8,
+    width: 7,
+    height: 7,
     borderRadius: radii.full,
   },
   pill: {
@@ -309,8 +325,8 @@ const styles = StyleSheet.create({
     borderRadius: radii.full,
   },
   errorWrap: {
-    width: 16,
-    height: 16,
+    width: 14,
+    height: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -323,7 +339,10 @@ const styles = StyleSheet.create({
   },
   label: {
     ...typography.caption,
+    fontSize: 12,
+    lineHeight: 16,
     color: colors.textSecondary,
     fontWeight: '500',
+    includeFontPadding: false,
   },
 });

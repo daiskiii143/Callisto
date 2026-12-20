@@ -1,6 +1,21 @@
 export { streamChatCompletion, testProviderConnection } from './client';
 export type { StreamChatOptions } from './client';
 export {
+  AUTO_FREE_MODEL_ID,
+  AUTO_FREE_OPTION,
+  CURATED_MODELS,
+  FALLBACK_OPENROUTER_FREE_MODELS,
+  OPENROUTER_MODELS_URL,
+  fetchOpenRouterFreeModels,
+  formatContextLength,
+  getCachedModels,
+  getModelShortLabel,
+  getStaticModels,
+  refreshProviderModels,
+  resolveOpenRouterAutoCandidates,
+} from './models';
+export type { CachedModelsMap, CachedProviderModels, ModelOption } from './models';
+export {
   ProviderHttpError,
   createSseLineParser,
   extractErrorMessage,

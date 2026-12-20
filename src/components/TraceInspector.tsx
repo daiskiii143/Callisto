@@ -93,12 +93,12 @@ export function TraceInspector({
     <SurfaceCard
       collapsible
       defaultExpanded={defaultExpanded}
-      toggleAccessibilityLabel="Toggle traces and cost inspector"
+      toggleAccessibilityLabel="Toggle usage and traces"
       header={
         <View style={styles.headerRow}>
           <View style={styles.titleWrap}>
             <Activity size={16} strokeWidth={1.75} color={colors.textSecondary} />
-            <Text style={typography.heading}>Traces & cost</Text>
+            <Text style={typography.heading}>Usage & traces</Text>
           </View>
           <Text style={typography.meta}>
             {`${assistantMessages.length} runs`}
@@ -144,9 +144,8 @@ export function TraceInspector({
         ) : null}
 
         {recentMessages.length === 0 && recentTools.length === 0 ? (
-          <Text style={typography.bodySecondary}>
-            No persisted inference or tool traces yet. Send a prompt in Canvas to
-            record latency, token usage, and cost here.
+          <Text style={typography.caption}>
+            No usage recorded yet. Send a message in Canvas to track latency and tokens.
           </Text>
         ) : null}
 

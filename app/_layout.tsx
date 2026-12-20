@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import { Tabs } from 'expo-router';
+import { DarkTheme, Tabs, ThemeProvider, type Theme } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
@@ -8,6 +8,18 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { BottomNavBar, SpringButton, type CallistoRouteKey } from '@/components';
 import { initDatabase } from '@/storage';
 import { colors, layout, spacing, typography } from '@/theme';
+
+const CallistoNavTheme: Theme = {
+  ...DarkTheme,
+  colors: {
+    ...DarkTheme.colors,
+    background: colors.bg,
+    card: colors.navBg,
+    border: colors.border,
+    text: colors.textPrimary,
+    primary: colors.accent,
+  },
+};
 
 function isCallistoRoute(name: string): name is CallistoRouteKey {
   return (
@@ -63,64 +75,67 @@ export default function RootLayout() {
 
   return (
     <GestureHandlerRootView style={styles.root}>
-      <SafeAreaProvider>
-        <StatusBar style="light" />
-        {dbStatus === 'error' ? (
-          <View style={styles.errorScreen}>
-            <Text style={typography.title}>Storage unavailable</Text>
-            <Text style={[typography.bodySecondary, styles.errorCopy]}>
-              {dbError ?? 'Local SQLite initialization failed.'}
-            </Text>
-            <SpringButton
-              label="Retry"
-              variant="primary"
-              onPress={() => {
-                void bootDatabase();
+      <SafeAreaProvider style={styles.root}>
+        <ThemeProvider value={CallistoNavTheme}>
+          <StatusBar style="light" />
+          {dbStatus === 'error' ? (
+            <View style={styles.errorScreen}>
+              <Text style={typography.title}>Storage unavailable</Text>
+              <Text style={[typography.bodySecondary, styles.errorCopy]}>
+                {dbError ?? 'Unable to open local storage.'}
+              </Text>
+              <SpringButton
+                label="Retry"
+                variant="primary"
+                onPress={() => {
+                  void bootDatabase();
+                }}
+              />
+            </View>
+          ) : dbStatus === 'loading' ? (
+            <View style={styles.loadingCanvas} />
+          ) : (
+            <Tabs
+              screenOptions={{
+                headerShown: false,
+                sceneStyle: styles.scene,
+                animation: 'none',
+                tabBarHideOnKeyboard: true,
               }}
-            />
-          </View>
-        ) : dbStatus === 'loading' ? (
-          <View style={styles.loadingCanvas} />
-        ) : (
-          <Tabs
-            screenOptions={{
-              headerShown: false,
-              sceneStyle: styles.scene,
-              animation: 'fade',
-            }}
-            tabBar={({ state, emitter, navigateToTab }) => {
-              const currentRouteName = state.routes[state.index]?.name ?? 'index';
-              const activeRoute: CallistoRouteKey = isCallistoRoute(currentRouteName)
-                ? currentRouteName
-                : 'index';
+              tabBar={({ state, emitter, navigateToTab }) => {
+                const currentRouteName = state.routes[state.index]?.name ?? 'index';
+                const activeRoute: CallistoRouteKey = isCallistoRoute(currentRouteName)
+                  ? currentRouteName
+                  : 'index';
 
-              return (
-                <BottomNavBar
-                  activeRoute={activeRoute}
-                  onSelect={(nextRoute) => {
-                    const target = state.routes.find((r) => r.name === nextRoute);
-                    if (!target) {
-                      return;
-                    }
-                    const event = emitter.emit({
-                      type: 'tabPress',
-                      target: target.key,
-                      canPreventDefault: true,
-                    });
-                    if (!event.defaultPrevented) {
-                      navigateToTab(target.key);
-                    }
-                  }}
-                />
-              );
-            }}
-          >
-            <Tabs.Screen name="index" options={{ title: 'Canvas' }} />
-            <Tabs.Screen name="workspace" options={{ title: 'Files' }} />
-            <Tabs.Screen name="preview" options={{ title: 'Preview' }} />
-            <Tabs.Screen name="control" options={{ title: 'Control' }} />
-          </Tabs>
-        )}
+                return (
+                  <BottomNavBar
+                    activeRoute={activeRoute}
+                    onSelect={(nextRoute) => {
+                      const target = state.routes.find((r) => r.name === nextRoute);
+                      if (!target) {
+                        return;
+                      }
+                      const event = emitter.emit({
+                        type: 'tabPress',
+                        target: target.key,
+                        canPreventDefault: true,
+                      });
+                      if (!event.defaultPrevented) {
+                        navigateToTab(target.key);
+                      }
+                    }}
+                  />
+                );
+              }}
+            >
+              <Tabs.Screen name="index" options={{ title: 'Canvas' }} />
+              <Tabs.Screen name="workspace" options={{ title: 'Files' }} />
+              <Tabs.Screen name="preview" options={{ title: 'Preview' }} />
+              <Tabs.Screen name="control" options={{ title: 'Control' }} />
+            </Tabs>
+          )}
+        </ThemeProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
