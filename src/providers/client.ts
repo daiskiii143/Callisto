@@ -209,12 +209,15 @@ async function runSingleAttempt(
   }
 }
 
+const MAX_AUTO_FREE_CANDIDATES = 4;
+
 async function expandProviderTargets(
   provider: ProviderId,
   model: string,
   baseUrl: string,
   isFallback: boolean,
   disableAutoCandidates: boolean,
+  requireTools: boolean,
 ): Promise<ResolvedTarget[]> {
   const isOpenRouterAuto =
     provider === 'openrouter' &&
@@ -222,7 +225,11 @@ async function expandProviderTargets(
 
   if (isOpenRouterAuto && !disableAutoCandidates) {
     const apiKey = await getSecret('openrouter');
-    const candidates = await resolveOpenRouterAutoCandidates(apiKey);
+    const candidates = (
+      await resolveOpenRouterAutoCandidates(apiKey, {
+        requireTools,
+      })
+    ).slice(0, MAX_AUTO_FREE_CANDIDATES);
     return candidates.map((candidateId, index) => ({
       provider,
       model: candidateId,
@@ -256,12 +263,14 @@ async function resolveTargets(options: StreamChatOptions): Promise<ResolvedTarge
       ? routing.customBaseUrl.trim()
       : PROVIDER_DEFAULTS[primaryProvider].baseUrl);
 
+  const requireTools = Boolean(options.tools && options.tools.length > 0);
   const targets = await expandProviderTargets(
     primaryProvider,
     primaryModel,
     primaryBaseUrl,
     false,
     Boolean(options.disableAutoCandidates),
+    requireTools,
   );
 
   if (!options.disableFallback && routing.fallbackProvider) {
@@ -279,6 +288,7 @@ async function resolveTargets(options: StreamChatOptions): Promise<ResolvedTarge
       fbBaseUrl,
       true,
       Boolean(options.disableAutoCandidates),
+      requireTools,
     );
 
     const existingKeys = new Set(targets.map((t) => `${t.provider}::${t.model}`));
@@ -426,10 +436,14 @@ export async function streamChatCompletion(
           target.isAutoCandidate &&
           canSwitchToFallback(error, true)
         ) {
+          const totalAuto = targets.filter((t) => t.isAutoCandidate).length;
+          const nextIdx = tIdx + 2;
           options.onEvent?.({
             type: 'status',
             status: 'fallback',
-            message: `Switching to ${nextTarget.model}`,
+            message: nextTarget.isAutoCandidate
+              ? `Trying free model ${nextIdx}/${totalAuto}`
+              : `Switching to ${nextTarget.model}`,
             provider: nextTarget.provider,
             model: nextTarget.model,
           });

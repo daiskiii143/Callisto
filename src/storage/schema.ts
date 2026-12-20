@@ -80,6 +80,14 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_checkpoints_thread_id ON agent_checkpoints(thread_id, updated_at DESC);
     `,
   },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE messages ADD COLUMN tool_calls_json TEXT;
+      ALTER TABLE messages ADD COLUMN tool_call_id TEXT;
+      ALTER TABLE messages ADD COLUMN tool_name TEXT;
+    `,
+  },
 ] as const;
 
 export const SCHEMA_VERSION =

@@ -8,6 +8,7 @@ export {
   createToolRegistry,
   resolvePendingToolCall,
   runAgentTurn,
+  toChatHistory,
 } from './harness';
 export {
   CALLISTO_CORE_IDENTITY,
@@ -35,6 +36,7 @@ export {
   updateDesignSpec,
 } from './specGate';
 export type {
+  AgentToolLifecycleEvent,
   AgentTurnOptions,
   AgentTurnPhase,
   AgentTurnResult,

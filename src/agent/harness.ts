@@ -1,7 +1,9 @@
 import {
   streamChatCompletion,
   type ChatMessageInput,
+  type StreamEvent,
   type ToolCallDefinition,
+  type ToolCallRecordLite,
 } from '@/providers';
 import {
   checkpointsRepo,
@@ -12,7 +14,10 @@ import {
 } from '@/storage';
 
 import { compressContextMessages } from './context';
+import { toChatHistory } from './history';
 import { buildSystemPrompt, loadActiveAgentRules } from './rules';
+
+export { toChatHistory };
 import { parseAndRepairToolArgs } from './schemaRepair';
 import type {
   AgentTurnOptions,
@@ -112,21 +117,6 @@ function requiresUserApproval(tool: RegisteredTool | undefined): boolean {
   return tool.riskLevel === 'write' || tool.riskLevel === 'destructive';
 }
 
-function toChatHistory(records: readonly MessageRecord[]): ChatMessageInput[] {
-  return records
-    .filter(
-      (msg) =>
-        msg.role === 'user' ||
-        msg.role === 'assistant' ||
-        msg.role === 'system' ||
-        msg.role === 'tool',
-    )
-    .map((msg) => ({
-      role: msg.role,
-      content: msg.content,
-    }));
-}
-
 async function saveCheckpoint(
   id: string,
   threadId: string,
@@ -178,7 +168,38 @@ export async function runAgentTurn(
 
   let checkpoint: CheckpointRecord | null = null;
   let finalContent = '';
+  let inFlightPartialContent = '';
   let stepsUsed = 0;
+  let pendingToolCallsForStep: ToolCallRecordLite[] = [];
+  const answeredToolCallIds = new Set<string>();
+
+  const INTERRUPTED_TOOL_CONTENT = 'Interrupted before this tool ran.';
+
+  const flushUnansweredToolCalls = async () => {
+    if (pendingToolCallsForStep.length === 0) {
+      return;
+    }
+    const unanswered = pendingToolCallsForStep.filter(
+      (tc) => tc.id && !answeredToolCallIds.has(tc.id),
+    );
+    pendingToolCallsForStep = [];
+    for (const tc of unanswered) {
+      answeredToolCallIds.add(tc.id);
+      try {
+        const syntheticMsg = await messagesRepo.addMessage({
+          threadId: options.threadId,
+          role: 'tool',
+          content: INTERRUPTED_TOOL_CONTENT,
+          toolCallId: tc.id,
+          toolName: tc.name,
+        });
+        messagesCreated.push(syntheticMsg);
+        options.onMessagePersisted?.(syntheticMsg);
+      } catch {
+        // Best-effort persistence for interrupted tool rows.
+      }
+    }
+  };
 
   try {
     const agentRules = await loadActiveAgentRules(projectId);
@@ -194,6 +215,7 @@ export async function runAgentTurn(
       content: options.userPrompt,
     });
     messagesCreated.push(userMsg);
+    options.onMessagePersisted?.(userMsg);
 
     const workingHistory: ChatMessageInput[] = [
       ...toChatHistory(options.history),
@@ -218,6 +240,7 @@ export async function runAgentTurn(
 
     for (let step = 0; step < maxSteps; step += 1) {
       if (options.signal?.aborted) {
+        await flushUnansweredToolCalls();
         if (plan[1]) plan[1].status = 'failed';
         emitPlan();
         checkpoint = await saveCheckpoint(
@@ -246,36 +269,57 @@ export async function runAgentTurn(
         maxContextTokens: options.maxContextTokens,
       });
 
+      inFlightPartialContent = '';
       const streamResult = await streamChatCompletion({
         systemPrompt,
         messages: compressed.messages,
         tools: toolDefinitions.length > 0 ? toolDefinitions : undefined,
         signal: options.signal,
-        onEvent: options.onStreamEvent,
+        onEvent(event: StreamEvent) {
+          if (event.type === 'token') {
+            inFlightPartialContent += event.delta;
+          }
+          options.onStreamEvent?.(event);
+        },
       });
 
+      inFlightPartialContent = '';
       finalContent = streamResult.content;
 
-      const assistantMsg = await messagesRepo.addMessage({
-        threadId: options.threadId,
-        role: 'assistant',
-        content: streamResult.content,
-        model: streamResult.model,
-        provider: streamResult.provider,
-        inputTokens: streamResult.usage.inputTokens ?? null,
-        outputTokens: streamResult.usage.outputTokens ?? null,
-        latencyMs: streamResult.latencyMs,
-        estCostUsd: streamResult.usage.estCostUsd ?? null,
-      });
-      messagesCreated.push(assistantMsg);
+      const hasToolCalls =
+        !streamResult.aborted && streamResult.toolCalls.length > 0;
+      const shouldPersistAssistant =
+        streamResult.content.trim().length > 0 || hasToolCalls;
 
-      workingHistory.push({
-        role: 'assistant',
-        content: streamResult.content,
-        ...(streamResult.toolCalls.length > 0
-          ? { toolCalls: streamResult.toolCalls }
-          : {}),
-      });
+      let assistantMsg: MessageRecord | null = null;
+      if (shouldPersistAssistant) {
+        assistantMsg = await messagesRepo.addMessage({
+          threadId: options.threadId,
+          role: 'assistant',
+          content: streamResult.content,
+          toolCallsJson: hasToolCalls
+            ? JSON.stringify(streamResult.toolCalls)
+            : null,
+          model: streamResult.model,
+          provider: streamResult.provider,
+          inputTokens: streamResult.usage.inputTokens ?? null,
+          outputTokens: streamResult.usage.outputTokens ?? null,
+          latencyMs: streamResult.latencyMs,
+          estCostUsd: streamResult.usage.estCostUsd ?? null,
+        });
+        messagesCreated.push(assistantMsg);
+        options.onMessagePersisted?.(assistantMsg);
+
+        if (hasToolCalls) {
+          pendingToolCallsForStep = [...streamResult.toolCalls];
+        }
+
+        workingHistory.push({
+          role: 'assistant',
+          content: streamResult.content,
+          ...(hasToolCalls ? { toolCalls: streamResult.toolCalls } : {}),
+        });
+      }
 
       if (streamResult.aborted) {
         if (plan[1]) plan[1].status = 'failed';
@@ -325,6 +369,31 @@ export async function runAgentTurn(
       }
 
       for (const tc of streamResult.toolCalls) {
+        if (options.signal?.aborted) {
+          await flushUnansweredToolCalls();
+          if (plan[1]) plan[1].status = 'failed';
+          emitPlan();
+          checkpoint = await saveCheckpoint(
+            checkpointId,
+            options.threadId,
+            'failed',
+            stepsUsed,
+            'failed',
+            { plan, reason: 'aborted' },
+            options.onCheckpoint,
+          );
+          return {
+            status: 'aborted',
+            finalContent,
+            stepsUsed,
+            messagesCreated,
+            checkpoint,
+            plan,
+          };
+        }
+        if (!assistantMsg) {
+          break;
+        }
         const registered = registry
           .listTools()
           .find((entry) => entry.definition.name === tc.name);
@@ -375,19 +444,42 @@ export async function runAgentTurn(
             options.onCheckpoint,
           );
 
+          options.onToolEvent?.({
+            type: 'tool_approval',
+            toolCallId: persistedCall.id,
+            toolName: tc.name,
+            riskLevel,
+          });
+
           const decision: ApprovalDecision | null = options.onApprovalRequired
             ? await options.onApprovalRequired(pendingApproval)
             : null;
 
-          if (decision === null) {
+          if (decision === null || options.signal?.aborted) {
+            await messagesRepo.updateToolCallStatus(
+              persistedCall.id,
+              'failed',
+              JSON.stringify({ ok: false, content: INTERRUPTED_TOOL_CONTENT }),
+            );
+            await flushUnansweredToolCalls();
+            if (plan[1]) plan[1].status = 'failed';
+            emitPlan();
+            checkpoint = await saveCheckpoint(
+              checkpointId,
+              options.threadId,
+              'failed',
+              stepsUsed,
+              'failed',
+              { plan, reason: 'aborted_during_approval' },
+              options.onCheckpoint,
+            );
             return {
-              status: 'waiting_approval',
+              status: 'aborted',
               finalContent,
               stepsUsed,
               messagesCreated,
               checkpoint,
               plan,
-              pendingApproval,
             };
           }
 
@@ -398,12 +490,21 @@ export async function runAgentTurn(
               'rejected',
               JSON.stringify({ ok: false, content: rejectedContent }),
             );
+            options.onToolEvent?.({
+              type: 'tool_rejected',
+              toolCallId: persistedCall.id,
+              toolName: tc.name,
+            });
             const toolMsg = await messagesRepo.addMessage({
               threadId: options.threadId,
               role: 'tool',
               content: rejectedContent,
+              toolCallId: tc.id,
+              toolName: tc.name,
             });
+            answeredToolCallIds.add(tc.id);
             messagesCreated.push(toolMsg);
+            options.onMessagePersisted?.(toolMsg);
             workingHistory.push({
               role: 'tool',
               name: tc.name,
@@ -425,6 +526,14 @@ export async function runAgentTurn(
           );
         }
 
+        options.onToolEvent?.({
+          type: 'tool_start',
+          toolCallId: persistedCall.id,
+          toolName: tc.name,
+          riskLevel,
+          argsJson: repairedArgs.rawRepaired,
+        });
+
         const execResult = await registry.executeTool(
           tc.name,
           repairedArgs.ok ? repairedArgs.args : tc.arguments,
@@ -442,12 +551,24 @@ export async function runAgentTurn(
           JSON.stringify(execResult),
         );
 
+        options.onToolEvent?.({
+          type: 'tool_finish',
+          toolCallId: persistedCall.id,
+          toolName: tc.name,
+          ok: execResult.ok,
+          content: execResult.content,
+        });
+
         const toolMsg = await messagesRepo.addMessage({
           threadId: options.threadId,
           role: 'tool',
           content: execResult.content,
+          toolCallId: tc.id,
+          toolName: tc.name,
         });
+        answeredToolCallIds.add(tc.id);
         messagesCreated.push(toolMsg);
+        options.onMessagePersisted?.(toolMsg);
         workingHistory.push({
           role: 'tool',
           name: tc.name,
@@ -455,9 +576,11 @@ export async function runAgentTurn(
           content: execResult.content,
         });
       }
+      pendingToolCallsForStep = [];
     }
 
     // Strict maxSteps guard reached without terminal assistant response.
+    await flushUnansweredToolCalls();
     const guardMessage = `Stopped after reaching maxSteps limit (${maxSteps}).`;
     if (plan[1]) plan[1].status = 'failed';
     emitPlan();
@@ -482,6 +605,21 @@ export async function runAgentTurn(
   } catch (error) {
     const message =
       error instanceof Error ? error.message : 'Agent turn failed unexpectedly.';
+    await flushUnansweredToolCalls();
+    if (inFlightPartialContent.trim().length > 0) {
+      finalContent = inFlightPartialContent;
+      try {
+        const partialMsg = await messagesRepo.addMessage({
+          threadId: options.threadId,
+          role: 'assistant',
+          content: inFlightPartialContent,
+        });
+        messagesCreated.push(partialMsg);
+        options.onMessagePersisted?.(partialMsg);
+      } catch {
+        // Best-effort persistence for partial text.
+      }
+    }
     if (plan[1]?.status === 'in_progress') {
       plan[1].status = 'failed';
     }

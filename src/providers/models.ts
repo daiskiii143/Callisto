@@ -11,6 +11,7 @@ export interface ModelOption {
   label: string;
   provider: ProviderId;
   isFree?: boolean;
+  supportsTools?: boolean;
   contextLength?: number;
   description?: string;
 }
@@ -206,6 +207,7 @@ interface OpenRouterRawModel {
   id?: unknown;
   name?: unknown;
   context_length?: unknown;
+  supported_parameters?: unknown;
   pricing?: {
     prompt?: unknown;
     completion?: unknown;
@@ -421,11 +423,17 @@ export async function fetchOpenRouterFreeModels(
         typeof row.context_length === 'number' && row.context_length > 0
           ? row.context_length
           : undefined;
+      const supportsTools = Array.isArray(row.supported_parameters)
+        ? row.supported_parameters.some(
+            (param) => typeof param === 'string' && param.toLowerCase() === 'tools',
+          )
+        : undefined;
       freeModels.push({
         id,
         label: cleanOpenRouterLabel(row.name, id),
         provider: 'openrouter',
         isFree: true,
+        supportsTools,
         contextLength: ctx,
       });
     }
@@ -490,12 +498,18 @@ export async function refreshProviderModels(
  */
 export async function resolveOpenRouterAutoCandidates(
   apiKey?: string | null,
+  options?: { requireTools?: boolean },
 ): Promise<string[]> {
+  const requireTools = Boolean(options?.requireTools);
   const cached = await getCachedModels('openrouter');
   let pool = cached.models.filter((m) => m.id !== AUTO_FREE_MODEL_ID);
 
+  const missingToolsMetadata =
+    requireTools && pool.length > 0 && pool.every((m) => m.supportsTools === undefined);
   const isStale =
-    cached.updatedAt === null || Date.now() - cached.updatedAt > MODELS_CACHE_TTL_MS;
+    cached.updatedAt === null ||
+    Date.now() - cached.updatedAt > MODELS_CACHE_TTL_MS ||
+    missingToolsMetadata;
 
   if (isStale) {
     try {
@@ -511,6 +525,13 @@ export async function resolveOpenRouterAutoCandidates(
 
   if (pool.length === 0) {
     pool = [...FALLBACK_OPENROUTER_FREE_MODELS];
+  }
+
+  if (requireTools) {
+    const toolCapable = pool.filter((m) => m.supportsTools === true);
+    if (toolCapable.length > 0) {
+      pool = toolCapable;
+    }
   }
 
   const orderedIds: string[] = [];

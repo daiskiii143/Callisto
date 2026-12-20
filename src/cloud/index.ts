@@ -4,6 +4,7 @@ export {
   getFailedRunErrorSnippet,
   getLatestWorkflowRun,
   pollCiUntilDone,
+  waitForCommitChecks,
 } from './ciPoller';
 export {
   GitHubApiError,
@@ -18,13 +19,18 @@ export {
   verifyGitHubToken,
 } from './github';
 export { applySearchReplacePatch, buildUnifiedDiff } from './patcher';
-export { registerCloudTools } from './tools';
+export {
+  getStagedPatchesForThread,
+  registerCloudTools,
+} from './tools';
 export type { CloudToolsCallbacks } from './tools';
 export type {
   AtomicCommitResult,
   AtomicFileChange,
   CiPollOptions,
   CiWorkflowRun,
+  CommitChecksResult,
+  CommitChecksState,
   GitHubFileContent,
   GitHubRepoSummary,
   GitHubRepoTreeResult,
@@ -36,4 +42,5 @@ export type {
   StagedPatch,
   UnifiedDiffLine,
   UnifiedDiffResult,
+  WaitForCommitChecksOptions,
 } from './types';

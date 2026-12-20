@@ -82,6 +82,8 @@ export interface UnifiedDiffResult {
 }
 
 export interface StagedPatch {
+  id?: string;
+  baseSha?: string;
   path: string;
   action: 'create' | 'update' | 'delete';
   afterContent?: string;
@@ -105,4 +107,29 @@ export interface CiPollOptions {
   threadId?: string;
   checkpointId?: string;
   onStatus?: (run: CiWorkflowRun | null, elapsedMs: number) => void;
+}
+
+export type CommitChecksState = 'pending' | 'success' | 'failure' | 'none' | 'aborted' | 'timeout';
+
+export interface CommitChecksResult {
+  state: CommitChecksState;
+  sha: string;
+  summary: string;
+  errorSnippet?: string;
+  previewUrl?: string;
+  elapsedMs: number;
+}
+
+export interface WaitForCommitChecksOptions {
+  intervalMs?: number;
+  timeoutMs?: number;
+  noChecksGraceMs?: number;
+  signal?: AbortSignal;
+  onStatus?: (status: {
+    state: CommitChecksState;
+    summary: string;
+    elapsedMs: number;
+    previewUrl?: string;
+  }) => void;
+  onPreviewUrl?: (url: string) => void;
 }

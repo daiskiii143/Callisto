@@ -56,8 +56,50 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
+      - name: Run unit tests
+        run: npm test
+
       - name: Generate native Android project
         run: npx expo prebuild --platform android --non-interactive
+
+      - name: Patch Gradle release signingConfig
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = "android/app/build.gradle";
+            let text = fs.readFileSync(file, "utf8");
+            if (!text.includes("MYAPP_UPLOAD_STORE_FILE")) {
+              const releaseSigningBlock = `
+        release {
+            if (project.hasProperty("MYAPP_UPLOAD_STORE_FILE")) {
+                storeFile file(MYAPP_UPLOAD_STORE_FILE)
+                storePassword MYAPP_UPLOAD_STORE_PASSWORD
+                keyAlias MYAPP_UPLOAD_KEY_ALIAS
+                keyPassword MYAPP_UPLOAD_KEY_PASSWORD
+            }
+        }`;
+              const prevAfterSigning = text;
+              text = text.replace(
+                /signingConfigs\s*\{/,
+                (m) => m + releaseSigningBlock,
+              );
+              if (text === prevAfterSigning) {
+                throw new Error("Failed to patch signingConfigs block in android/app/build.gradle");
+              }
+              const prevAfterBuildTypes = text;
+              text = text.replace(
+                /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
+                `$1signingConfig project.hasProperty("MYAPP_UPLOAD_STORE_FILE") ? signingConfigs.release : signingConfigs.debug`,
+              );
+              if (text === prevAfterBuildTypes) {
+                throw new Error("Failed to patch buildTypes.release.signingConfig in android/app/build.gradle");
+              }
+              fs.writeFileSync(file, text, "utf8");
+              console.log("Patched android/app/build.gradle with release signingConfig.");
+            } else {
+              console.log("android/app/build.gradle already configures MYAPP_UPLOAD_STORE_FILE.");
+            }
+          '
 
       - name: Configure optional release signing
         env:
@@ -100,6 +142,28 @@ jobs:
           TARGET_NAME="callisto-${RAW_VERSION}.apk"
           cp "$APK_PATH" "$TARGET_NAME"
           echo "name=$TARGET_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK signing certificate
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "apksigner not found under $SDK_ROOT/build-tools"
+            exit 1
+          fi
+          CERT_OUT=$("$APKSIGNER" verify --print-certs "${{ steps.apk.outputs.name }}")
+          echo "$CERT_OUT"
+          SHA256=$(echo "$CERT_OUT" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print $NF}')
+          echo "### APK Signing Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- File: \`${{ steps.apk.outputs.name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Mode: \`${SIGNING_MODE}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Cert SHA-256: \`${SHA256:-unknown}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$SIGNING_MODE" = "release" ]; then
+            if echo "$CERT_OUT" | grep -qi 'CN=Android Debug'; then
+              echo "ERROR: Release signing secrets were provided, but APK is still debug-signed!"
+              exit 1
+            fi
+          fi
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4

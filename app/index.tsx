@@ -49,23 +49,31 @@ import {
 } from '@/components';
 import {
   approveDesignSpec,
-  buildSystemPrompt,
-  compressContextMessages,
   createDefaultDesignSpec,
+  createToolRegistry,
   detectUiBuildPrompt,
+  runAgentTurn,
   skipDesignSpec,
   updateDesignSpec,
+  type AgentToolLifecycleEvent,
+  type ApprovalDecision,
   type DesignSpec,
   type PendingToolApproval,
 } from '@/agent';
+import {
+  getStagedPatchesForThread,
+  parseRepoFullName,
+  registerCloudTools,
+  type RepoContext,
+  type StagedPatch,
+} from '@/cloud';
+import { listMcpServers, registerMcpTools } from '@/mcp';
 import { haptics } from '@/motion';
 import {
   AUTO_FREE_MODEL_ID,
   PROVIDER_DEFAULTS,
   getCachedModels,
   getModelShortLabel,
-  streamChatCompletion,
-  type ChatMessageInput,
   type ModelOption,
 } from '@/providers';
 import {
@@ -211,6 +219,9 @@ export default function CommandCanvasScreen() {
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const composerInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const approvalResolverRef = useRef<
+    ((decision: ApprovalDecision | null) => void) | null
+  >(null);
   const stickToBottomRef = useRef(true);
   const lastPromptRef = useRef<string | null>(null);
 
@@ -243,6 +254,7 @@ export default function CommandCanvasScreen() {
   const [approvedSpec, setApprovedSpec] = useState<DesignSpec | null>(null);
   const [pendingApproval, setPendingApproval] =
     useState<PendingToolApproval | null>(null);
+  const [stagedPatches, setStagedPatches] = useState<StagedPatch[]>([]);
   const [approvalBusy, setApprovalBusy] = useState(false);
 
   const [liveRunOpen, setLiveRunOpen] = useState(false);
@@ -296,14 +308,50 @@ export default function CommandCanvasScreen() {
   const loadPendingApprovalForThread = useCallback(async (threadId: string) => {
     try {
       const calls = await messagesRepo.listToolCallsForThread(threadId, 100);
-      const pending = calls.find((call) => call.status === 'pending');
-      if (!pending) {
+      const pendingCalls = calls.filter((call) => call.status === 'pending');
+      if (pendingCalls.length === 0) {
         setPendingApproval(null);
         return;
       }
+
+      const hasActiveResolver = approvalResolverRef.current !== null;
+      const surfaceable = hasActiveResolver
+        ? pendingCalls.find(
+            (call) =>
+              call.riskLevel === 'write' || call.riskLevel === 'destructive',
+          )
+        : undefined;
+
+      const stalePending = pendingCalls.filter(
+        (call) => call.id !== surfaceable?.id,
+      );
+
+      for (const stale of stalePending) {
+        await messagesRepo.updateToolCallStatus(
+          stale.id,
+          'failed',
+          JSON.stringify({ ok: false, content: 'Interrupted' }),
+        );
+      }
+
+      if (stalePending.length > 0 && !surfaceable) {
+        const ckpt = await checkpointsRepo.getLatestCheckpoint(threadId);
+        if (
+          ckpt &&
+          (ckpt.status === 'waiting_approval' || ckpt.status === 'running')
+        ) {
+          await checkpointsRepo.updateCheckpointStatus(ckpt.id, 'failed');
+        }
+      }
+
+      if (!surfaceable) {
+        setPendingApproval(null);
+        return;
+      }
+
       let parsedArgs: Record<string, unknown> = {};
       try {
-        const obj = JSON.parse(pending.argsJson) as unknown;
+        const obj = JSON.parse(surfaceable.argsJson) as unknown;
         if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
           parsedArgs = obj as Record<string, unknown>;
         }
@@ -311,13 +359,13 @@ export default function CommandCanvasScreen() {
         parsedArgs = {};
       }
       setPendingApproval({
-        toolCallId: pending.id,
-        messageId: pending.messageId,
-        threadId: pending.threadId,
-        toolName: pending.toolName,
-        riskLevel: pending.riskLevel,
+        toolCallId: surfaceable.id,
+        messageId: surfaceable.messageId,
+        threadId: surfaceable.threadId,
+        toolName: surfaceable.toolName,
+        riskLevel: surfaceable.riskLevel,
         args: parsedArgs,
-        argsJson: pending.argsJson,
+        argsJson: surfaceable.argsJson,
       });
     } catch {
       // Keep UI responsive.
@@ -412,7 +460,12 @@ export default function CommandCanvasScreen() {
     }, [refreshConfigAndKey, setTabBarHidden]),
   );
 
-  const visibleMessages = messages.filter((m) => m.role !== 'system');
+  const visibleMessages = messages.filter(
+    (m) =>
+      m.role !== 'system' &&
+      m.role !== 'tool' &&
+      (m.role !== 'assistant' || m.content.trim().length > 0),
+  );
   const showWelcome =
     initialized &&
     !hasActiveKey &&
@@ -501,6 +554,12 @@ export default function CommandCanvasScreen() {
 
   const handleStop = () => {
     void haptics.medium();
+    if (approvalResolverRef.current) {
+      const resolve = approvalResolverRef.current;
+      approvalResolverRef.current = null;
+      setPendingApproval(null);
+      resolve(null);
+    }
     abortRef.current?.abort();
   };
 
@@ -534,33 +593,7 @@ export default function CommandCanvasScreen() {
       );
     }
 
-    const userMsg = await messagesRepo.addMessage({
-      threadId: thread.id,
-      role: 'user',
-      content: trimmed,
-    });
-    const rawHistory: ChatMessageInput[] = [
-      ...messages
-        .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'system')
-        .map((m) => ({
-          role: m.role,
-          content: m.content,
-        })),
-      { role: 'user', content: trimmed },
-    ];
-
-    const systemPrompt = buildSystemPrompt({
-      agentRules,
-      activeDesignSpec: specForTurn,
-    });
-    const compressed = compressContextMessages({
-      messages: rawHistory,
-      systemPrompt,
-    });
-
-    setMessages((prev) => [...prev, userMsg]);
-    scrollToEndIfSticky(true);
-
+    const historySnapshot = [...messages];
     const controller = new AbortController();
     abortRef.current = controller;
     setStreaming(true);
@@ -569,7 +602,6 @@ export default function CommandCanvasScreen() {
     const targetLabel = project?.repoFullName ?? 'Workspace';
     setLiveRun(createInitialRunSnapshot(trimmed, targetLabel));
 
-    let receivedFirstToken = false;
     const appendLog = (entry: string, stage?: LiveRunStageId, progress?: number) => {
       setLiveRun((prev) => {
         if (!prev) return prev;
@@ -586,59 +618,202 @@ export default function CommandCanvasScreen() {
       });
     };
 
-    try {
-      appendLog(`Routing via ${getModelShortLabel(routing.activeProvider, routing.activeModel || AUTO_FREE_MODEL_ID, cachedModels)}`, 'reading', 0.44);
+    const handleToolLifecycle = (event: AgentToolLifecycleEvent) => {
+      if (event.type === 'tool_start') {
+        if (event.toolName === 'list_repo_files' || event.toolName === 'read_repo_file') {
+          appendLog(`Running ${event.toolName}`, 'reading', 0.45);
+        } else if (
+          event.toolName === 'propose_file_patch' ||
+          event.toolName === 'commit_repo_changes'
+        ) {
+          appendLog(`Running ${event.toolName}`, 'patching', 0.68);
+        } else if (
+          event.toolName === 'check_ci_status' ||
+          event.toolName === 'wait_for_ci'
+        ) {
+          appendLog('Checking CI status', 'checks', 0.85);
+        } else {
+          appendLog(`Running ${event.toolName}`, 'reading', 0.5);
+        }
+      } else if (event.type === 'tool_approval') {
+        appendLog(`Approval required: ${event.toolName}`, 'patching', 0.75);
+      } else if (event.type === 'tool_rejected') {
+        appendLog(`Rejected ${event.toolName}`, 'patching', 0.6);
+      } else if (event.type === 'tool_finish') {
+        const prefix = event.ok ? 'Done' : 'Failed';
+        const nextStage: LiveRunStageId | undefined =
+          event.toolName === 'commit_repo_changes' && event.ok ? 'checks' : undefined;
+        appendLog(
+          `${prefix}: ${event.toolName}`,
+          nextStage,
+          nextStage === 'checks' ? 0.9 : undefined,
+        );
+      }
+    };
 
-      const result = await streamChatCompletion({
-        messages: compressed.messages,
-        systemPrompt,
+    try {
+      const registry = createToolRegistry();
+      const parsedRepo = project?.repoFullName
+        ? parseRepoFullName(project.repoFullName)
+        : null;
+      const repoContext: RepoContext | null = parsedRepo
+        ? {
+            owner: parsedRepo.owner,
+            repo: parsedRepo.repo,
+            branch: project?.defaultBranch || 'main',
+          }
+        : null;
+
+      let noCiMap: Record<string, boolean> = {};
+      try {
+        const rawNoCi = await settingsRepo.getSetting('noCiProjects');
+        if (rawNoCi) {
+          const parsed = JSON.parse(rawNoCi) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            noCiMap = parsed as Record<string, boolean>;
+          }
+        }
+      } catch {
+        noCiMap = {};
+      }
+
+      registerCloudTools(registry, () => repoContext, {
+        onPatchProposed(patch) {
+          setStagedPatches(getStagedPatchesForThread(thread.id));
+          appendLog(
+            `Diff ready: ${patch.path} (+${patch.diff.additions}/-${patch.diff.deletions})`,
+            'patching',
+            0.72,
+          );
+        },
+        onCommitCompleted(commitSha, _commitUrl, filesChanged) {
+          setStagedPatches(getStagedPatchesForThread(thread.id));
+          appendLog(
+            `Committed ${filesChanged} file(s) (${commitSha.slice(0, 7)}) to ${repoContext?.branch ?? 'branch'}`,
+            'checks',
+            0.85,
+          );
+        },
+        noCiDetected() {
+          return projectId ? Boolean(noCiMap[projectId]) : false;
+        },
+        onNoCiChange(noCi) {
+          if (!projectId) return;
+          noCiMap[projectId] = noCi;
+          if (!noCi) {
+            delete noCiMap[projectId];
+          }
+          void settingsRepo
+            .setSetting('noCiProjects', JSON.stringify(noCiMap))
+            .catch(() => {
+              // Best-effort persistence of CI detection hint.
+            });
+        },
+        onCiStatus(status) {
+          const secs = Math.max(0, Math.round(status.elapsedMs / 1000));
+          const progress = status.state === 'success' || status.state === 'none' ? 1 : 0.9;
+          setLiveRun((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeStage: 'checks',
+                  progress,
+                  stageNotes: {
+                    ...prev.stageNotes,
+                    checks: `${status.summary} (${secs}s)`,
+                  },
+                }
+              : prev,
+          );
+        },
+        onPreviewUrl(url) {
+          appendLog(`Preview URL: ${url}`, 'checks', 0.95);
+          if (projectId) {
+            void projectsRepo
+              .updateProject(projectId, { previewUrl: url })
+              .then((updated) => {
+                if (updated) {
+                  setProject(updated);
+                }
+              })
+              .catch(() => {
+                // Best-effort persistence of discovered preview URL.
+              });
+          }
+        },
+      });
+
+      const mcpServers = await listMcpServers();
+      const enabledMcp = mcpServers.filter((srv) => srv.enabled);
+      if (enabledMcp.length > 0) {
+        const mcpResults = await registerMcpTools(registry, enabledMcp, {
+          signal: controller.signal,
+        });
+        const discoveredCount = mcpResults.reduce(
+          (sum, r) => sum + (r.ok ? r.tools.length : 0),
+          0,
+        );
+        if (discoveredCount > 0) {
+          appendLog(`MCP ready (${discoveredCount} tools)`, 'thinking', 0.25);
+        }
+      }
+
+      appendLog(
+        `Routing via ${getModelShortLabel(routing.activeProvider, routing.activeModel || AUTO_FREE_MODEL_ID, cachedModels)}`,
+        'thinking',
+        0.2,
+      );
+
+      const turnResult = await runAgentTurn({
+        threadId: thread.id,
+        projectId,
+        userPrompt: trimmed,
+        history: historySnapshot,
+        activeDesignSpec: specForTurn,
+        maxSteps: repoContext ? 20 : undefined,
+        toolRegistry: registry,
         signal: controller.signal,
-        onEvent(event) {
+        onStreamEvent(event) {
           if (event.type === 'token') {
-            if (!receivedFirstToken) {
-              receivedFirstToken = true;
-              appendLog('Streaming patch & explanation', 'patching', 0.72);
-            }
             setStreamingText((prev) => prev + event.delta);
             scrollToEndIfSticky(false);
+          } else if (event.type === 'tool_call') {
+            setStreamingText('');
           } else if (event.type === 'status') {
             appendLog(
               event.status === 'fallback'
                 ? 'Switching to fallback free model'
                 : 'Retrying request',
-              'reading',
-              0.5,
             );
           }
         },
+        onToolEvent: handleToolLifecycle,
+        onMessagePersisted(persisted) {
+          setMessages((prev) => [...prev, persisted]);
+          setThreads((prev) => {
+            const updatedThread = {
+              ...thread,
+              updatedAt: persisted.createdAt,
+            };
+            return [
+              updatedThread,
+              ...prev.filter((item) => item.id !== updatedThread.id),
+            ];
+          });
+          scrollToEndIfSticky(true);
+        },
+        onApprovalRequired(approval) {
+          setPendingApproval(approval);
+          return new Promise<ApprovalDecision | null>((resolve) => {
+            approvalResolverRef.current = resolve;
+          });
+        },
       });
 
-      if (result.content.trim().length > 0) {
-        const persisted = await messagesRepo.addMessage({
-          threadId: thread.id,
-          role: 'assistant',
-          content: result.content,
-          model: result.model,
-          provider: result.provider,
-          inputTokens: result.usage.inputTokens ?? null,
-          outputTokens: result.usage.outputTokens ?? null,
-          latencyMs: result.latencyMs,
-          estCostUsd: result.usage.estCostUsd ?? null,
-        });
-        setMessages((prev) => [...prev, persisted]);
-        setThreads((prev) => {
-          const updatedThread = {
-            ...thread,
-            updatedAt: persisted.createdAt,
-          };
-          return [
-            updatedThread,
-            ...prev.filter((item) => item.id !== updatedThread.id),
-          ];
-        });
-      }
-
-      if (result.aborted) {
+      if (
+        turnResult.status === 'aborted' ||
+        turnResult.status === 'waiting_approval'
+      ) {
         setLiveRun((prev) =>
           prev
             ? {
@@ -650,9 +825,24 @@ export default function CommandCanvasScreen() {
               }
             : prev,
         );
-      } else {
+      } else if (turnResult.status === 'failed') {
+        const errMsg =
+          turnResult.lastError ?? 'Request failed. Please try again.';
+        setErrorBanner(errMsg);
+        setLiveRun((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'failed',
+                progress: 0,
+                subtitle: 'Run failed',
+                logs: [...prev.logs.slice(-15), errMsg],
+              }
+            : prev,
+        );
+        void haptics.warning();
+      } else if (turnResult.status === 'completed') {
         void haptics.success();
-        const shortLatency = formatLatency(result.latencyMs);
         setLiveRun((prev) =>
           prev
             ? {
@@ -660,14 +850,15 @@ export default function CommandCanvasScreen() {
                 status: 'review_ready',
                 activeStage: 'checks',
                 progress: 1,
-                subtitle: 'Ready for review',
+                subtitle: 'Completed',
                 stageNotes: {
                   ...prev.stageNotes,
-                  checks: shortLatency
-                    ? `Passed in ${shortLatency} · ready for review`
-                    : 'Checks passed · ready for review',
+                  checks: `Finished in ${turnResult.stepsUsed} step(s)`,
                 },
-                logs: [...prev.logs.slice(-15), 'Checks complete · ready for approval'],
+                logs: [
+                  ...prev.logs.slice(-15),
+                  `Turn complete (${turnResult.stepsUsed} step${turnResult.stepsUsed === 1 ? '' : 's'})`,
+                ],
               }
             : prev,
         );
@@ -690,6 +881,12 @@ export default function CommandCanvasScreen() {
       );
       void haptics.warning();
     } finally {
+      if (approvalResolverRef.current) {
+        const resolve = approvalResolverRef.current;
+        approvalResolverRef.current = null;
+        setPendingApproval(null);
+        resolve(null);
+      }
       abortRef.current = null;
       setStreaming(false);
       setStreamingText('');
@@ -743,6 +940,13 @@ export default function CommandCanvasScreen() {
   };
 
   const handleApproveToolCall = async (approval: PendingToolApproval) => {
+    if (approvalResolverRef.current) {
+      const resolve = approvalResolverRef.current;
+      approvalResolverRef.current = null;
+      setPendingApproval(null);
+      resolve('approve');
+      return;
+    }
     setApprovalBusy(true);
     try {
       await messagesRepo.updateToolCallStatus(approval.toolCallId, 'approved');
@@ -761,6 +965,13 @@ export default function CommandCanvasScreen() {
   };
 
   const handleRejectToolCall = async (approval: PendingToolApproval) => {
+    if (approvalResolverRef.current) {
+      const resolve = approvalResolverRef.current;
+      approvalResolverRef.current = null;
+      setPendingApproval(null);
+      resolve('reject');
+      return;
+    }
     setApprovalBusy(true);
     try {
       await messagesRepo.updateToolCallStatus(
@@ -1268,6 +1479,7 @@ export default function CommandCanvasScreen() {
       <ApprovalSheet
         approval={pendingApproval}
         busy={approvalBusy}
+        stagedPatches={stagedPatches}
         onApprove={(item) => {
           void handleApproveToolCall(item);
         }}

@@ -24,10 +24,28 @@ function clipSnippet(value: string, maxLen = 96): string {
   return flat.length > maxLen ? `${flat.slice(0, maxLen)}...` : flat;
 }
 
+function normalizeToLf(text: string): string {
+  return text.replace(/\r\n/g, '\n');
+}
+
+function restoreLineEndings(text: string, useCrlf: boolean): string {
+  return useCrlf ? text.replace(/\n/g, '\r\n') : text;
+}
+
+function hasMixedLineEndings(text: string): boolean {
+  const hasCrlf = text.includes('\r\n');
+  if (!hasCrlf) {
+    return false;
+  }
+  const withoutCrlf = text.replace(/\r\n/g, '');
+  return withoutCrlf.includes('\n');
+}
+
 /**
  * Strictly applies exact search-and-replace patches.
- * Fails loudly without mutating content if any search block is empty, missing,
- * or matches more than once (ambiguous).
+ * Normalizes CRLF to LF for matching and restores CRLF in the output when the
+ * original file used CRLF. Fails loudly without mutating content if the file
+ * has mixed line endings or any search block is empty, missing, or ambiguous.
  */
 export function applySearchReplacePatch(
   originalContent: string,
@@ -42,7 +60,17 @@ export function applySearchReplacePatch(
     };
   }
 
-  let current = originalContent;
+  if (hasMixedLineEndings(originalContent)) {
+    return {
+      ok: false,
+      error: 'File has mixed line endings; edit manually.',
+      failedPatchIndex: -1,
+      matchCount: 0,
+    };
+  }
+
+  const useCrlf = originalContent.includes('\r\n');
+  let current = normalizeToLf(originalContent);
 
   for (let i = 0; i < patches.length; i += 1) {
     const patch = patches[i];
@@ -55,11 +83,14 @@ export function applySearchReplacePatch(
       };
     }
 
-    const matchCount = countExactOccurrences(current, patch.search);
+    const search = normalizeToLf(patch.search);
+    const replace = normalizeToLf(patch.replace);
+
+    const matchCount = countExactOccurrences(current, search);
     if (matchCount === 0) {
       return {
         ok: false,
-        error: `Patch #${i + 1} search block not found: "${clipSnippet(patch.search)}"`,
+        error: `Patch #${i + 1} search block not found: "${clipSnippet(search)}"`,
         failedPatchIndex: i,
         matchCount: 0,
       };
@@ -67,22 +98,23 @@ export function applySearchReplacePatch(
     if (matchCount > 1) {
       return {
         ok: false,
-        error: `Patch #${i + 1} search block is ambiguous (matched ${matchCount} locations): "${clipSnippet(patch.search)}"`,
+        error: `Patch #${i + 1} search block is ambiguous (matched ${matchCount} locations): "${clipSnippet(search)}"`,
         failedPatchIndex: i,
         matchCount,
       };
     }
 
-    const idx = current.indexOf(patch.search);
+    const idx = current.indexOf(search);
+    // Slice concatenation keeps literal tokens like "$&" intact.
     current =
       current.slice(0, idx) +
-      patch.replace +
-      current.slice(idx + patch.search.length);
+      replace +
+      current.slice(idx + search.length);
   }
 
   return {
     ok: true,
-    content: current,
+    content: restoreLineEndings(current, useCrlf),
     appliedCount: patches.length,
   };
 }

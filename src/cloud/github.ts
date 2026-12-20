@@ -85,10 +85,22 @@ export function parseRepoFullName(fullName: string): { owner: string; repo: stri
 
 function assertSafeRelativePath(path: string): string {
   const normalized = path.replace(/\\/g, '/').trim().replace(/^\/+/, '');
-  if (!normalized || normalized.includes('..') || normalized.includes('\0')) {
+  if (!normalized || normalized.includes('\0')) {
+    throw new Error(`Invalid repository file path: "${path}"`);
+  }
+  const segments = normalized.split('/');
+  if (segments.some((seg) => seg === '..')) {
     throw new Error(`Invalid repository file path: "${path}"`);
   }
   return normalized;
+}
+
+function encodeBranchPath(branch: string): string {
+  return branch
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .map(encodeURIComponent)
+    .join('/');
 }
 
 function encodePathSegments(path: string): string {
@@ -253,7 +265,7 @@ export async function getRepoTree(
   branch: string,
 ): Promise<GitHubRepoTreeResult> {
   const response = await githubRequest(
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeBranchPath(branch)}?recursive=1`,
   );
   const data = (await response.json()) as {
     sha: string;
@@ -362,7 +374,7 @@ export async function commitFilesAtomic(
   }
 
   const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
-  const refPath = `${baseEndpoint}/git/ref/heads/${encodeURIComponent(branch)}`;
+  const refPath = `${baseEndpoint}/git/ref/heads/${encodeBranchPath(branch)}`;
 
   // 1. Resolve current branch HEAD commit SHA.
   const refRes = await githubRequest(refPath);
@@ -452,7 +464,7 @@ export async function commitFilesAtomic(
 
   // 6. Fast-forward branch ref atomically to the new commit.
   await githubRequest(
-    `${baseEndpoint}/git/refs/heads/${encodeURIComponent(branch)}`,
+    `${baseEndpoint}/git/refs/heads/${encodeBranchPath(branch)}`,
     {
       method: 'PATCH',
       body: JSON.stringify({

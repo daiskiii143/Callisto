@@ -1,7 +1,13 @@
 import { checkpointsRepo } from '@/storage';
 
+import { waitForCommitChecksWithRequest } from './ciCore';
 import { githubRequest } from './github';
-import type { CiPollOptions, CiWorkflowRun } from './types';
+import type {
+  CiPollOptions,
+  CiWorkflowRun,
+  CommitChecksResult,
+  WaitForCommitChecksOptions,
+} from './types';
 
 export const MAX_SELF_HEAL_RETRIES = 3;
 
@@ -57,16 +63,56 @@ function mapRun(raw: WorkflowRunApi, fallbackBranch: string): CiWorkflowRun {
   };
 }
 
+interface CheckRunsApiResponse {
+  total_count?: number;
+  check_runs?: {
+    id: number;
+    name?: string;
+    status?: string;
+    conclusion?: string | null;
+    html_url?: string;
+    app?: { slug?: string } | null;
+    output?: { title?: string | null; summary?: string | null } | null;
+  }[];
+}
+
+interface CombinedStatusApiResponse {
+  state?: string;
+  total_count?: number;
+  statuses?: {
+    context?: string;
+    state?: string;
+    description?: string | null;
+    target_url?: string | null;
+  }[];
+}
+
+interface DeploymentApiItem {
+  id: number;
+  environment?: string;
+}
+
+interface DeploymentStatusApiItem {
+  state?: string;
+  environment_url?: string | null;
+  target_url?: string | null;
+}
+
 /**
- * Fetches the latest GitHub Actions workflow run for the given branch.
+ * Fetches the latest GitHub Actions workflow run for the given branch
+ * (optionally filtered by commit `head_sha`).
  */
 export async function getLatestWorkflowRun(
   owner: string,
   repo: string,
   branch: string,
+  headSha?: string,
 ): Promise<CiWorkflowRun | null> {
+  const shaQuery = headSha?.trim()
+    ? `&head_sha=${encodeURIComponent(headSha.trim())}`
+    : '';
   const response = await githubRequest(
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=1`,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs?branch=${encodeURIComponent(branch)}${shaQuery}&per_page=1`,
   );
   const data = (await response.json()) as { workflow_runs?: WorkflowRunApi[] };
   const latest = data.workflow_runs?.[0];
@@ -136,6 +182,20 @@ export async function getFailedRunErrorSnippet(
   }
 
   return trimToTailLines(headerLines.join('\n'));
+}
+
+/**
+ * Polls GitHub Check Runs, Commit Statuses (Vercel/Netlify), Actions Runs,
+ * and Deployments (every 3rd poll) for a specific commit SHA.
+ * Returns `{ state: 'success' }` only after 2 consecutive green polls >=10s apart.
+ */
+export async function waitForCommitChecks(
+  owner: string,
+  repo: string,
+  sha: string,
+  options: WaitForCommitChecksOptions = {},
+): Promise<CommitChecksResult> {
+  return waitForCommitChecksWithRequest(githubRequest, owner, repo, sha, options);
 }
 
 /**

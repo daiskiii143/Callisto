@@ -1,3 +1,5 @@
+import Constants from 'expo-constants';
+
 import { createSseLineParser } from '@/providers';
 
 import { getMcpServerToken } from './storage';
@@ -14,6 +16,10 @@ import type {
 const MCP_PROTOCOL_VERSION = '2025-03-26';
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_TOOL_PAGES = 10;
+
+function getClientVersion(): string {
+  return Constants.expoConfig?.version ?? '0.0.0';
+}
 
 export class McpClientError extends Error {
   readonly code?: number;
@@ -203,7 +209,49 @@ export class McpClient {
     }
   }
 
-  /** Performs protocol handshake and stores any returned session ID. */
+  private async sendNotification(
+    method: string,
+    params?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const payload: Record<string, unknown> = {
+      jsonrpc: '2.0',
+      method,
+      ...(params ? { params } : {}),
+    };
+
+    const token = await getMcpServerToken(this.server.id);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      ...(token ? buildAuthHeader(this.server.authHeaderName, token) : {}),
+      ...(this.sessionId ? { 'Mcp-Session-Id': this.sessionId } : {}),
+    };
+
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(signal?.reason);
+    if (signal?.aborted) {
+      return;
+    }
+    signal?.addEventListener('abort', onExternalAbort);
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+
+    try {
+      await fetch(this.server.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch {
+      // Best-effort notification per MCP Streamable HTTP spec.
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  /** Performs protocol handshake, stores any returned session ID, and sends notifications/initialized. */
   async initialize(signal?: AbortSignal): Promise<McpInitializeResult> {
     const result = await this.sendRpc<McpInitializeResult>(
       'initialize',
@@ -212,12 +260,13 @@ export class McpClient {
         capabilities: {},
         clientInfo: {
           name: 'Callisto',
-          version: '0.1.0',
+          version: getClientVersion(),
         },
       },
       signal,
     );
     this.initialized = true;
+    await this.sendNotification('notifications/initialized', undefined, signal);
     return result;
   }
 

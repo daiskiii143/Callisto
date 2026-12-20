@@ -14,6 +14,9 @@ interface MessageRow {
   thread_id: string;
   role: MessageRole;
   content: string;
+  tool_calls_json: string | null;
+  tool_call_id: string | null;
+  tool_name: string | null;
   model: string | null;
   provider: string | null;
   input_tokens: number | null;
@@ -42,6 +45,9 @@ function mapMessageRow(row: MessageRow): MessageRecord {
     threadId: row.thread_id,
     role: row.role,
     content: row.content,
+    toolCallsJson: row.tool_calls_json ?? null,
+    toolCallId: row.tool_call_id ?? null,
+    toolName: row.tool_name ?? null,
     model: row.model,
     provider: row.provider,
     inputTokens: row.input_tokens,
@@ -74,7 +80,8 @@ export async function listMessages(
   const db = await getDatabase();
   const safeLimit = Math.max(1, Math.min(limit, 500));
   const rows = await db.getAllAsync<MessageRow>(
-    `SELECT id, thread_id, role, content, model, provider, input_tokens, output_tokens, latency_ms, est_cost_usd, created_at
+    `SELECT id, thread_id, role, content, tool_calls_json, tool_call_id, tool_name,
+            model, provider, input_tokens, output_tokens, latency_ms, est_cost_usd, created_at
      FROM messages
      WHERE thread_id = ?
      ORDER BY created_at ASC
@@ -93,13 +100,16 @@ export async function addMessage(input: CreateMessageInput): Promise<MessageReco
   await runTransaction(db, async (txn) => {
     await txn.runAsync(
       `INSERT INTO messages (
-         id, thread_id, role, content, model, provider,
-         input_tokens, output_tokens, latency_ms, est_cost_usd, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+         id, thread_id, role, content, tool_calls_json, tool_call_id, tool_name,
+         model, provider, input_tokens, output_tokens, latency_ms, est_cost_usd, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
       id,
       input.threadId,
       input.role,
       input.content,
+      input.toolCallsJson ?? null,
+      input.toolCallId ?? null,
+      input.toolName ?? null,
       input.model ?? null,
       input.provider ?? null,
       input.inputTokens ?? null,
@@ -120,6 +130,9 @@ export async function addMessage(input: CreateMessageInput): Promise<MessageReco
     threadId: input.threadId,
     role: input.role,
     content: input.content,
+    toolCallsJson: input.toolCallsJson ?? null,
+    toolCallId: input.toolCallId ?? null,
+    toolName: input.toolName ?? null,
     model: input.model ?? null,
     provider: input.provider ?? null,
     inputTokens: input.inputTokens ?? null,

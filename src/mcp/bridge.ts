@@ -1,8 +1,11 @@
 import type { ToolExecutor } from '@/agent';
 import type { ToolRiskLevel } from '@/storage';
 
-import { McpClient } from './client';
+import { McpClient, McpClientError } from './client';
+import { buildMcpToolName } from './naming';
 import { updateMcpServer } from './storage';
+
+export { buildMcpToolName };
 import type {
   McpDiscoveryResult,
   McpServerConfig,
@@ -45,15 +48,16 @@ export function classifyMcpToolRisk(tool: McpToolSchema): ToolRiskLevel {
   return 'write';
 }
 
-function sanitizeSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_');
-}
-
-/**
- * Generates a collision-free tool ID (`mcp_<serverId>_<toolName>`).
- */
-export function buildMcpToolName(serverId: string, toolName: string): string {
-  return `mcp_${sanitizeSegment(serverId)}_${sanitizeSegment(toolName)}`;
+function isMcpSessionExpiredError(error: unknown): boolean {
+  if (!(error instanceof McpClientError)) {
+    return false;
+  }
+  if (error.status === 404) {
+    return true;
+  }
+  return /session.*(expired|not found|invalid|missing)|mcp-session-id/i.test(
+    error.message,
+  );
 }
 
 export interface RegisterMcpToolsCallbacks {
@@ -100,9 +104,23 @@ export async function discoverMcpServer(
   }
 }
 
+interface CachedMcpServerSession {
+  key: string;
+  client: McpClient;
+  tools: McpToolSchema[];
+}
+
+const sessionDiscoveryCache = new Map<string, CachedMcpServerSession>();
+
+/** Clears the per-session MCP discovery cache (e.g., when servers change). */
+export function clearMcpSessionCache(): void {
+  sessionDiscoveryCache.clear();
+}
+
 /**
  * Discovers tools from all enabled MCP servers and registers them with Step 4's
  * `ToolExecutor` registry under namespaced IDs with conservative risk gating.
+ * Caches discovery per session keyed by server id, URL, and auth header name.
  */
 export async function registerMcpTools(
   registry: ToolExecutor,
@@ -111,16 +129,39 @@ export async function registerMcpTools(
 ): Promise<McpDiscoveryResult[]> {
   const enabledServers = servers.filter((server) => server.enabled);
   const results: McpDiscoveryResult[] = [];
+  const usedNames = new Set<string>(
+    registry.listTools().map((entry) => entry.definition.name),
+  );
 
   for (const server of enabledServers) {
-    const client = new McpClient(server);
+    const cacheKey = `${server.id}|${server.url}|${server.authHeaderName ?? ''}`;
+    const cached = sessionDiscoveryCache.get(server.id);
+
+    let client: McpClient;
+    let tools: McpToolSchema[];
+    let usedCache = false;
+
     try {
-      await client.initialize(callbacks?.signal);
-      const tools = await client.listTools(callbacks?.signal);
+      if (cached && cached.key === cacheKey) {
+        client = cached.client;
+        tools = cached.tools;
+        usedCache = true;
+      } else {
+        client = new McpClient(server);
+        await client.initialize(callbacks?.signal);
+        tools = await client.listTools(callbacks?.signal);
+        sessionDiscoveryCache.set(server.id, { key: cacheKey, client, tools });
+      }
 
       for (const tool of tools) {
         const riskLevel = classifyMcpToolRisk(tool);
-        const namespacedName = buildMcpToolName(server.id, tool.name);
+        let namespacedName = buildMcpToolName(server.id, tool.name);
+        if (usedNames.has(namespacedName)) {
+          namespacedName = buildMcpToolName(server.id, tool.name, {
+            forceHash: true,
+          });
+        }
+        usedNames.add(namespacedName);
 
         registry.registerTool({
           definition: {
@@ -134,11 +175,32 @@ export async function registerMcpTools(
           riskLevel,
           requiresApproval: riskLevel !== 'read',
           async execute(args, context) {
-            const callResult = await client.callTool(
-              tool.name,
-              args,
-              context.signal,
-            );
+            let callResult;
+            try {
+              callResult = await client.callTool(
+                tool.name,
+                args,
+                context.signal,
+              );
+            } catch (error) {
+              if (!isMcpSessionExpiredError(error)) {
+                throw error;
+              }
+              sessionDiscoveryCache.delete(server.id);
+              const freshClient = new McpClient(server);
+              await freshClient.initialize(context.signal);
+              sessionDiscoveryCache.set(server.id, {
+                key: cacheKey,
+                client: freshClient,
+                tools,
+              });
+              client = freshClient;
+              callResult = await client.callTool(
+                tool.name,
+                args,
+                context.signal,
+              );
+            }
             return {
               ok: !callResult.isError,
               content:
@@ -150,11 +212,13 @@ export async function registerMcpTools(
         });
       }
 
-      await updateMcpServer(server.id, {
-        lastConnectedAt: Date.now(),
-        lastError: null,
-        lastToolCount: tools.length,
-      });
+      if (!usedCache) {
+        await updateMcpServer(server.id, {
+          lastConnectedAt: Date.now(),
+          lastError: null,
+          lastToolCount: tools.length,
+        });
+      }
 
       const discovery: McpDiscoveryResult = {
         serverId: server.id,
@@ -165,6 +229,7 @@ export async function registerMcpTools(
       results.push(discovery);
       callbacks?.onServerDiscovered?.(discovery);
     } catch (error) {
+      sessionDiscoveryCache.delete(server.id);
       const message =
         error instanceof Error ? error.message : 'MCP discovery failed.';
       await updateMcpServer(server.id, { lastError: message });

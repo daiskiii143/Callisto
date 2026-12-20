@@ -21,6 +21,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ChevronDown, ShieldAlert, ShieldCheck } from 'lucide-react-native';
 
 import type { PendingToolApproval } from '@/agent';
+import type { StagedPatch } from '@/cloud';
 import { haptics, motionTiming, springConfig } from '@/motion';
 import { colors, layout, radii, spacing, typography } from '@/theme';
 import { SpringButton } from './SpringButton';
@@ -28,6 +29,7 @@ import { SpringButton } from './SpringButton';
 export interface ApprovalSheetProps {
   approval: PendingToolApproval | null;
   busy?: boolean;
+  stagedPatches?: StagedPatch[];
   onApprove: (approval: PendingToolApproval) => void;
   onReject: (approval: PendingToolApproval) => void;
 }
@@ -35,6 +37,30 @@ export interface ApprovalSheetProps {
 const DISMISS_TRANSLATION_Y = 96;
 const DISMISS_VELOCITY_Y = 650;
 const SHEET_OFFSCREEN_Y = 520;
+const CREATE_PREVIEW_LINE_LIMIT = 40;
+
+function isSensitiveRepoPath(rawPath: string): boolean {
+  const normalized = rawPath.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+  if (!normalized) {
+    return false;
+  }
+  if (normalized.startsWith('.github/')) {
+    return true;
+  }
+  // Root-level checks (no slash in normalized path).
+  if (!normalized.includes('/')) {
+    const lower = normalized.toLowerCase();
+    if (
+      lower === 'package.json' ||
+      lower.includes('.env') ||
+      lower.endsWith('.yml') ||
+      lower.endsWith('.yaml')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function formatArgsPreview(approval: PendingToolApproval): string {
   try {
@@ -51,18 +77,21 @@ function formatArgsPreview(approval: PendingToolApproval): string {
 export function ApprovalSheet({
   approval,
   busy = false,
+  stagedPatches = [],
   onApprove,
   onReject,
 }: ApprovalSheetProps) {
   const insets = useSafeAreaInsets();
   const reducedMotion = useReducedMotion();
   const [detailsExpanded, setDetailsExpanded] = useState(true);
+  const [expandedCreates, setExpandedCreates] = useState<Record<string, boolean>>({});
 
   const translateY = useSharedValue(SHEET_OFFSCREEN_Y);
 
   useEffect(() => {
     if (approval) {
       setDetailsExpanded(true);
+      setExpandedCreates({});
       void haptics.warning();
       translateY.value = reducedMotion
         ? 0
@@ -137,6 +166,32 @@ export function ApprovalSheet({
       : 'rgba(251, 191, 36, 0.34)';
 
   const previewText = formatArgsPreview(approval);
+  const isCommitTool = approval.toolName === 'commit_repo_changes';
+  const commitArgs = isCommitTool ? approval.args : null;
+  const commitPatchIds = Array.isArray(commitArgs?.patchIds)
+    ? (commitArgs.patchIds as unknown[]).filter((v): v is string => typeof v === 'string')
+    : [];
+  const commitCreates = Array.isArray(commitArgs?.creates)
+    ? (commitArgs.creates as { path?: string; content?: string }[]).filter(
+        (c) => c && typeof c.path === 'string',
+      )
+    : [];
+  const commitDeletes = Array.isArray(commitArgs?.deletes)
+    ? (commitArgs.deletes as unknown[]).filter((v): v is string => typeof v === 'string')
+    : [];
+  const matchedPatches = commitPatchIds
+    .map((id) => stagedPatches.find((p) => p.id === id))
+    .filter((p): p is StagedPatch => Boolean(p));
+  const affectedPaths: string[] = isCommitTool
+    ? [
+        ...matchedPatches.map((p) => p.path),
+        ...commitCreates.map((c) => c.path ?? ''),
+        ...commitDeletes,
+      ].filter(Boolean)
+    : [];
+  const sensitivePaths = Array.from(
+    new Set(affectedPaths.filter(isSensitiveRepoPath)),
+  );
   const bottomPadding = Math.max(insets.bottom, spacing.md) + spacing.sm;
 
   return (
@@ -215,9 +270,114 @@ export function ApprovalSheet({
               contentContainerStyle={styles.payloadContent}
               nestedScrollEnabled
             >
-              <Text selectable style={styles.payloadText}>
-                {previewText}
-              </Text>
+              {isCommitTool &&
+              (matchedPatches.length > 0 ||
+                commitCreates.length > 0 ||
+                commitDeletes.length > 0) ? (
+                <View style={styles.diffStack}>
+                  {sensitivePaths.length > 0 ? (
+                    <View style={styles.warningChip}>
+                      <ShieldAlert
+                        size={12}
+                        strokeWidth={1.75}
+                        color={colors.statusWarning}
+                      />
+                      <Text style={styles.warningChipText}>
+                        {`Sensitive path: ${sensitivePaths.join(', ')}`}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {typeof commitArgs?.message === 'string' &&
+                  commitArgs.message.trim() ? (
+                    <Text style={styles.commitMessage}>
+                      {commitArgs.message.trim()}
+                    </Text>
+                  ) : null}
+                  {matchedPatches.map((patch) => (
+                    <View
+                      key={patch.id ?? patch.path}
+                      style={styles.diffFileBlock}
+                    >
+                      <Text style={styles.diffFileHeader}>
+                        {patch.path} (+{patch.diff.additions}/-{patch.diff.deletions})
+                      </Text>
+                      {patch.diff.lines.map((line, idx) => {
+                        const prefix =
+                          line.type === 'add'
+                            ? '+'
+                            : line.type === 'remove'
+                              ? '-'
+                              : line.type === 'hunk'
+                                ? ''
+                                : ' ';
+                        const lineStyle =
+                          line.type === 'add'
+                            ? styles.diffAdd
+                            : line.type === 'remove'
+                              ? styles.diffRemove
+                              : line.type === 'hunk'
+                                ? styles.diffHunk
+                                : styles.diffContext;
+                        return (
+                          <Text key={`${patch.path}-${idx}`} style={lineStyle}>
+                            {`${prefix}${line.text}`}
+                          </Text>
+                        );
+                      })}
+                    </View>
+                  ))}
+                  {commitCreates.map((item) => {
+                    const createPath = item.path ?? '';
+                    const rawContent =
+                      typeof item.content === 'string' ? item.content : '';
+                    const allLines = rawContent.split(/\r?\n/);
+                    const isExpanded = Boolean(expandedCreates[createPath]);
+                    const hasMore = allLines.length > CREATE_PREVIEW_LINE_LIMIT;
+                    const shownText =
+                      isExpanded || !hasMore
+                        ? rawContent
+                        : allLines.slice(0, CREATE_PREVIEW_LINE_LIMIT).join('\n');
+                    return (
+                      <View key={`create-${createPath}`} style={styles.diffFileBlock}>
+                        <View style={styles.createHeaderRow}>
+                          <Text style={styles.diffFileHeader}>{createPath}</Text>
+                          <Text style={styles.newFileBadge}>new file</Text>
+                        </View>
+                        <Text selectable style={styles.diffAdd}>
+                          {shownText || '(empty file)'}
+                        </Text>
+                        {hasMore ? (
+                          <Pressable
+                            onPress={() => {
+                              void haptics.selection();
+                              setExpandedCreates((prev) => ({
+                                ...prev,
+                                [createPath]: !prev[createPath],
+                              }));
+                            }}
+                            style={styles.expandCreateBtn}
+                          >
+                            <Text style={styles.expandCreateText}>
+                              {isExpanded
+                                ? 'Show first 40 lines'
+                                : `Tap to expand (${allLines.length} lines)`}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                  {commitDeletes.map((path) => (
+                    <Text key={`delete-${path}`} style={styles.diffRemove}>
+                      {`- delete: ${path}`}
+                    </Text>
+                  ))}
+                </View>
+              ) : (
+                <Text selectable style={styles.payloadText}>
+                  {previewText}
+                </Text>
+              )}
             </ScrollView>
           ) : null}
 
@@ -336,6 +496,80 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 18,
     color: colors.textPrimary,
+  },
+  diffStack: {
+    gap: spacing.sm,
+  },
+  commitMessage: {
+    ...typography.label,
+    color: colors.textPrimary,
+  },
+  diffFileBlock: {
+    gap: 2,
+  },
+  diffFileHeader: {
+    ...typography.codeSmall,
+    fontWeight: '600',
+    color: colors.textSecondary,
+    marginBottom: 2,
+  },
+  diffAdd: {
+    ...typography.codeSmall,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.statusSuccess,
+  },
+  diffRemove: {
+    ...typography.codeSmall,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.statusError,
+  },
+  diffHunk: {
+    ...typography.codeSmall,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.textMuted,
+  },
+  diffContext: {
+    ...typography.codeSmall,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.textSecondary,
+  },
+  warningChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    alignSelf: 'flex-start',
+    borderRadius: radii.full,
+    borderWidth: layout.borderWidth,
+    borderColor: 'rgba(251, 191, 36, 0.34)',
+    backgroundColor: colors.statusWarningSubtle,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+  },
+  warningChipText: {
+    ...typography.meta,
+    color: colors.statusWarning,
+    fontWeight: '600',
+  },
+  createHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  newFileBadge: {
+    ...typography.meta,
+    color: colors.statusSuccess,
+    fontWeight: '600',
+  },
+  expandCreateBtn: {
+    paddingVertical: 4,
+  },
+  expandCreateText: {
+    ...typography.meta,
+    color: colors.textSecondary,
   },
   actionsRow: {
     flexDirection: 'row',

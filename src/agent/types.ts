@@ -96,6 +96,12 @@ export type AgentTurnPhase =
   | 'completed'
   | 'failed';
 
+export type AgentToolLifecycleEvent =
+  | { type: 'tool_start'; toolCallId: string; toolName: string; riskLevel: ToolRiskLevel; argsJson: string }
+  | { type: 'tool_approval'; toolCallId: string; toolName: string; riskLevel: ToolRiskLevel }
+  | { type: 'tool_rejected'; toolCallId: string; toolName: string }
+  | { type: 'tool_finish'; toolCallId: string; toolName: string; ok: boolean; content: string };
+
 export interface AgentTurnOptions {
   threadId: string;
   projectId?: string | null;
@@ -109,6 +115,8 @@ export interface AgentTurnOptions {
   signal?: AbortSignal;
   toolRegistry?: ToolExecutor;
   onStreamEvent?: (event: StreamEvent) => void;
+  onToolEvent?: (event: AgentToolLifecycleEvent) => void;
+  onMessagePersisted?: (message: MessageRecord) => void;
   onPlanUpdate?: (plan: PlanItem[]) => void;
   onCheckpoint?: (checkpoint: CheckpointRecord) => void;
   onApprovalRequired?: (

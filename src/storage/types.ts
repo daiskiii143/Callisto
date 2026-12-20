@@ -87,7 +87,8 @@ export type AppSettingKey =
   | 'fallbackModel'
   | 'defaultAgentRules'
   | 'mcpServers'
-  | 'cachedModels';
+  | 'cachedModels'
+  | 'noCiProjects';
 
 export interface ModelRoutingConfig {
   activeProvider: ProviderId;
@@ -154,6 +155,9 @@ export interface MessageRecord {
   threadId: string;
   role: MessageRole;
   content: string;
+  toolCallsJson: string | null;
+  toolCallId: string | null;
+  toolName: string | null;
   model: string | null;
   provider: string | null;
   inputTokens: number | null;
@@ -168,6 +172,9 @@ export interface CreateMessageInput {
   threadId: string;
   role: MessageRole;
   content: string;
+  toolCallsJson?: string | null;
+  toolCallId?: string | null;
+  toolName?: string | null;
   model?: string | null;
   provider?: string | null;
   inputTokens?: number | null;

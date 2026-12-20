@@ -1,17 +1,24 @@
 import { fetch as expoFetch } from 'expo/fetch';
 
-export interface SseMessage {
-  event?: string;
-  data: string;
-  id?: string;
-}
+import {
+  createSseLineParser,
+  type SseLineParser,
+  type SseMessage,
+} from './sseParser';
+
+export { createSseLineParser, type SseLineParser, type SseMessage };
 
 export interface PostSseStreamOptions {
   url: string;
   headers: Record<string, string>;
   body: Record<string, unknown>;
   signal?: AbortSignal;
+  /** Legacy per-attempt timeout override; applies to both first-byte and idle timers when set. */
   timeoutMs?: number;
+  /** Timeout waiting for the first response chunk (default 40_000ms). */
+  firstByteTimeoutMs?: number;
+  /** Idle timeout reset on every received chunk (default 45_000ms). */
+  idleTimeoutMs?: number;
   onMessage: (message: SseMessage) => void;
 }
 
@@ -80,90 +87,6 @@ export function extractErrorMessage(rawBody: string, status: number): string {
   return `HTTP ${status}: ${clipped}`;
 }
 
-export interface SseLineParser {
-  push: (chunk: string) => void;
-  finish: () => void;
-}
-
-/**
- * Incremental SSE frame parser handling CRLF/LF, multi-line `data:` fields,
- * `event:` headers, `id:` fields, and comment keep-alives across chunk splits.
- */
-export function createSseLineParser(
-  onMessage: (message: SseMessage) => void,
-): SseLineParser {
-  let buffer = '';
-  let currentEvent: string | undefined;
-  let currentId: string | undefined;
-  let dataLines: string[] = [];
-
-  const dispatch = () => {
-    if (dataLines.length === 0) {
-      currentEvent = undefined;
-      currentId = undefined;
-      return;
-    }
-    const data = dataLines.join('\n');
-    const msg: SseMessage = {
-      event: currentEvent,
-      id: currentId,
-      data,
-    };
-    currentEvent = undefined;
-    currentId = undefined;
-    dataLines = [];
-    onMessage(msg);
-  };
-
-  const processLine = (rawLine: string) => {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (line === '') {
-      dispatch();
-      return;
-    }
-    if (line.startsWith(':')) {
-      return;
-    }
-    const colonIdx = line.indexOf(':');
-    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
-    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
-    if (value.startsWith(' ')) {
-      value = value.slice(1);
-    }
-
-    if (field === 'data') {
-      dataLines.push(value);
-    } else if (field === 'event') {
-      currentEvent = value;
-    } else if (field === 'id') {
-      currentId = value;
-    }
-  };
-
-  return {
-    push(chunk: string) {
-      if (!chunk) {
-        return;
-      }
-      buffer += chunk;
-      let newlineIdx = buffer.indexOf('\n');
-      while (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx);
-        buffer = buffer.slice(newlineIdx + 1);
-        processLine(line);
-        newlineIdx = buffer.indexOf('\n');
-      }
-    },
-    finish() {
-      if (buffer.length > 0) {
-        processLine(buffer);
-        buffer = '';
-      }
-      dispatch();
-    },
-  };
-}
-
 function createAbortError(message = 'Stream aborted.'): ProviderHttpError {
   return new ProviderHttpError(message, { isAborted: true, retryable: false });
 }
@@ -184,6 +107,7 @@ function isAbortLike(error: unknown): boolean {
 async function streamWithExpoFetch(
   options: PostSseStreamOptions,
   signal: AbortSignal,
+  onChunk: () => void,
 ): Promise<boolean> {
   const response = await expoFetch(options.url, {
     method: 'POST',
@@ -221,7 +145,8 @@ async function streamWithExpoFetch(
       if (done) {
         break;
       }
-      if (value) {
+      if (value && value.byteLength > 0) {
+        onChunk();
         const text = decoder.decode(value, { stream: true });
         parser.push(text);
       }
@@ -245,6 +170,7 @@ async function streamWithExpoFetch(
 function streamWithXhr(
   options: PostSseStreamOptions,
   signal: AbortSignal,
+  onChunk: () => void,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -292,6 +218,7 @@ function streamWithXhr(
     const consumeDelta = () => {
       const fullText = xhr.responseText ?? '';
       if (fullText.length > lastIndex) {
+        onChunk();
         const delta = fullText.slice(lastIndex);
         lastIndex = fullText.length;
         parser.push(delta);
@@ -356,11 +283,35 @@ function streamWithXhr(
  * progressive `XMLHttpRequest` delta parsing if streaming body APIs are missing.
  */
 export async function postSseStream(options: PostSseStreamOptions): Promise<void> {
-  const timeoutMs = options.timeoutMs ?? 60_000;
+  const firstByteTimeoutMs = options.firstByteTimeoutMs ?? options.timeoutMs ?? 40_000;
+  const idleTimeoutMs = options.idleTimeoutMs ?? options.timeoutMs ?? 45_000;
   const controller = new AbortController();
   let timedOut = false;
+  let receivedFirstChunk = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const armTimer = (ms: number) => {
+    clearTimer();
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, ms);
+  };
+
+  const onChunk = () => {
+    receivedFirstChunk = true;
+    armTimer(idleTimeoutMs);
+  };
 
   const onExternalAbort = () => {
+    clearTimer();
     controller.abort(options.signal?.reason);
   };
 
@@ -369,10 +320,7 @@ export async function postSseStream(options: PostSseStreamOptions): Promise<void
   }
   options.signal?.addEventListener('abort', onExternalAbort);
 
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
+  armTimer(firstByteTimeoutMs);
 
   let receivedAnyEvent = false;
   const wrappedOptions: PostSseStreamOptions = {
@@ -383,24 +331,33 @@ export async function postSseStream(options: PostSseStreamOptions): Promise<void
     },
   };
 
+  const timeoutMessage = () =>
+    receivedFirstChunk
+      ? `Stream idle timeout (${Math.round(idleTimeoutMs / 1000)}s with no data).`
+      : `Provider did not respond within ${Math.round(firstByteTimeoutMs / 1000)}s.`;
+
   try {
     let usedStream = false;
     try {
-      usedStream = await streamWithExpoFetch(wrappedOptions, controller.signal);
+      usedStream = await streamWithExpoFetch(
+        wrappedOptions,
+        controller.signal,
+        onChunk,
+      );
     } catch (error) {
       if (error instanceof ProviderHttpError) {
         throw error;
       }
       if (timedOut) {
-        throw new ProviderHttpError('Provider request timed out.', {
+        throw new ProviderHttpError(timeoutMessage(), {
           isTimeout: true,
-          retryable: true,
+          retryable: !receivedFirstChunk,
         });
       }
       if (options.signal?.aborted || isAbortLike(error)) {
         throw createAbortError();
       }
-      if (receivedAnyEvent) {
+      if (receivedAnyEvent || receivedFirstChunk) {
         throw new ProviderHttpError(
           error instanceof Error ? error.message : 'Stream interrupted.',
           { isNetworkError: true, retryable: false },
@@ -411,16 +368,17 @@ export async function postSseStream(options: PostSseStreamOptions): Promise<void
     }
 
     if (!usedStream) {
-      await streamWithXhr(wrappedOptions, controller.signal);
+      armTimer(firstByteTimeoutMs);
+      await streamWithXhr(wrappedOptions, controller.signal, onChunk);
     }
   } catch (error) {
     if (error instanceof ProviderHttpError) {
       throw error;
     }
     if (timedOut) {
-      throw new ProviderHttpError('Provider request timed out.', {
+      throw new ProviderHttpError(timeoutMessage(), {
         isTimeout: true,
-        retryable: true,
+        retryable: !receivedFirstChunk,
       });
     }
     if (options.signal?.aborted || isAbortLike(error)) {
@@ -428,10 +386,10 @@ export async function postSseStream(options: PostSseStreamOptions): Promise<void
     }
     throw new ProviderHttpError(
       error instanceof Error ? error.message : 'Network error connecting to provider.',
-      { isNetworkError: true, retryable: true },
+      { isNetworkError: true, retryable: !receivedFirstChunk },
     );
   } finally {
-    clearTimeout(timer);
+    clearTimer();
     options.signal?.removeEventListener('abort', onExternalAbort);
   }
 }

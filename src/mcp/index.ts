@@ -1,6 +1,7 @@
 export {
   buildMcpToolName,
   classifyMcpToolRisk,
+  clearMcpSessionCache,
   discoverMcpServer,
   registerMcpTools,
 } from './bridge';
