@@ -8,6 +8,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -424,22 +425,30 @@ export default function ControlHubScreen() {
       const meta = await getRepoMetadata(parsed.owner, parsed.repo).catch(() => null);
       const fullName = meta?.fullName ?? parsed.fullName;
       const defaultBranch = meta?.defaultBranch ?? 'main';
+      const repoIsPrivate = Boolean(meta?.isPrivate);
 
       const updated = await projectsRepo.updateProject(target.id, {
         repoFullName: fullName,
         defaultBranch,
+        repoIsPrivate,
       });
       setProject(
         updated ?? {
           ...target,
           repoFullName: fullName,
           defaultBranch,
+          repoIsPrivate,
         },
       );
       setRepoUrlDraft('');
       setEditingRepoUrl(false);
       void haptics.success();
-      showFeedback(`Connected ${fullName} · ${defaultBranch}`, 'success');
+      showFeedback(
+        repoIsPrivate
+          ? `Connected ${fullName} (private) · ${defaultBranch}`
+          : `Connected ${fullName} · ${defaultBranch}`,
+        'success',
+      );
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Failed to connect repository.';
@@ -448,6 +457,25 @@ export default function ControlHubScreen() {
     } finally {
       setConnectingRepo(false);
     }
+  };
+
+  const handleToggleStraightToMain = async (value: boolean) => {
+    void haptics.selection();
+    const target = project ?? (await projectsRepo.getOrCreateDefaultProject());
+    const updated = await projectsRepo.updateProject(target.id, {
+      commitStraightToMain: value,
+    });
+    if (updated) {
+      setProject(updated);
+    } else {
+      setProject({ ...target, commitStraightToMain: value });
+    }
+    showFeedback(
+      value
+        ? 'Direct commits to default branch enabled.'
+        : 'PR-first commits enabled (default).',
+      'neutral',
+    );
   };
 
   const handleOpenCreateToken = async () => {
@@ -1076,6 +1104,43 @@ export default function ControlHubScreen() {
 
             <View style={styles.divider} />
 
+            {/* Per-project commit strategy */}
+            <View style={styles.repoStatusRow}>
+              <View style={styles.repoStatusCopy}>
+                <Text style={typography.label}>Commit straight to main</Text>
+                <Text style={styles.slotDescription}>
+                  {project?.commitStraightToMain
+                    ? 'Commits push directly to the default branch.'
+                    : 'Creates a callisto/... branch and opens a PR (default).'}
+                </Text>
+              </View>
+              <Switch
+                value={Boolean(project?.commitStraightToMain)}
+                onValueChange={(next) => {
+                  void handleToggleStraightToMain(next);
+                }}
+                trackColor={{ false: colors.surfaceElevated, true: colors.accent }}
+                thumbColor={
+                  project?.commitStraightToMain
+                    ? colors.accentInk
+                    : colors.textSecondary
+                }
+                accessibilityLabel="Commit straight to main"
+              />
+            </View>
+
+            {project?.repoIsPrivate &&
+            routing.activeProvider === 'openrouter' &&
+            (routing.activeModel === AUTO_FREE_MODEL_ID ||
+              routing.activeModel.endsWith(':free') ||
+              models.find((m) => m.id === routing.activeModel)?.isFree) ? (
+              <Text style={styles.privacyWarningText}>
+                Private repo connected with a free OpenRouter model: Prompts may be used for training.
+              </Text>
+            ) : null}
+
+            <View style={styles.divider} />
+
             {/* Optional GitHub Token for pushing / private repos */}
             <View style={styles.fieldGroup}>
               <View style={styles.modelHeaderRow}>
@@ -1444,6 +1509,7 @@ export default function ControlHubScreen() {
         visible={modelPickerOpen}
         activeProvider={activeProvider}
         activeModel={routing.activeModel}
+        isPrivateRepo={Boolean(project?.repoIsPrivate)}
         onClose={() => setModelPickerOpen(false)}
         onSelect={(providerId, modelId) => {
           void handleSelectModel(providerId, modelId);
@@ -1755,5 +1821,9 @@ const styles = StyleSheet.create({
   diagResultText: {
     ...typography.caption,
     flex: 1,
+  },
+  privacyWarningText: {
+    ...typography.caption,
+    color: colors.statusWarning,
   },
 });

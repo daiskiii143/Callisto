@@ -1,0 +1,69 @@
+name: Callisto Agent (Deep Mode)
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'Task for Callisto Deep Mode'
+        required: true
+        type: string
+      mode:
+        description: 'Mode (plan or build)'
+        required: false
+        default: 'build'
+        type: choice
+        options:
+          - plan
+          - build
+      provider:
+        description: 'OpenAI-compatible provider'
+        required: false
+        default: 'openrouter'
+        type: choice
+        options:
+          - openrouter
+          - groq
+          - openai
+          - gemini
+          - custom
+      model:
+        description: 'Model ID'
+        required: true
+        default: 'openrouter/free'
+        type: string
+      base_url:
+        description: 'Optional OpenAI-compatible base URL'
+        required: false
+        default: ''
+        type: string
+      max_steps:
+        description: 'Maximum steps'
+        required: false
+        default: '25'
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  callisto:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Callisto Deep Mode
+        uses: your-org/callisto/runner@v0.4.0
+        env:
+          CALLISTO_MODEL_KEY: ${{ secrets.CALLISTO_MODEL_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          task: ${{ inputs.task }}
+          mode: ${{ inputs.mode }}
+          provider: ${{ inputs.provider }}
+          model: ${{ inputs.model }}
+          base_url: ${{ inputs.base_url }}
+          max_steps: ${{ inputs.max_steps }}

@@ -7,6 +7,12 @@
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#060608",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#060608"
+    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.callisto.mobile",
@@ -18,6 +24,7 @@
       "softwareKeyboardLayoutMode": "resize",
       "userInterfaceStyle": "dark",
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#060608"
       }
     },

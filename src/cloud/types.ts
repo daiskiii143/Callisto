@@ -55,6 +55,16 @@ export interface AtomicCommitResult {
   branch: string;
   url: string;
   filesChanged: number;
+  prNumber?: number;
+  prUrl?: string;
+}
+
+export interface GitHubPullRequestResult {
+  number: number;
+  htmlUrl: string;
+  headRef: string;
+  baseRef: string;
+  title: string;
 }
 
 export interface SearchReplacePatch {

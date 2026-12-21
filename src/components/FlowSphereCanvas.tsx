@@ -1,11 +1,13 @@
-import React, { useEffect, useMemo, useRef } from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AppState, Platform, StyleSheet, View } from 'react-native';
 import { useReducedMotion } from 'react-native-reanimated';
 import { WebView } from 'react-native-webview';
 
 export interface FlowSphereCanvasProps {
   /** Logical square display size in dp/px. Defaults to 288 (w-72 h-72). */
   size?: number;
+  /** Pauses the particle animation loop (e.g. when the screen is unfocused). */
+  paused?: boolean;
 }
 
 const CANVAS_BASE = 300;
@@ -373,21 +375,53 @@ canvas{width:100%;height:100%;display:block;background:transparent!important}
     }
   }
   draw();
-  if(!reduced&&!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion:reduce)').matches)){
-    function loop(){t+=0.014;draw();requestAnimationFrame(loop);}
-    requestAnimationFrame(loop);
+  var isPaused=false;
+  var rafId=null;
+  var prefersReduced=reduced||(window.matchMedia&&window.matchMedia('(prefers-reduced-motion:reduce)').matches);
+  function loop(){
+    if(isPaused||prefersReduced){rafId=null;return;}
+    t+=0.014;draw();rafId=requestAnimationFrame(loop);
   }
+  window.__callistoSetPaused=function(next){
+    isPaused=!!next;
+    if(isPaused){
+      if(rafId!==null){cancelAnimationFrame(rafId);rafId=null;}
+    }else if(!prefersReduced&&rafId===null){
+      rafId=requestAnimationFrame(loop);
+    }
+  };
+  if(!prefersReduced){rafId=requestAnimationFrame(loop);}
 })();
 </script></body></html>`;
 }
 
-export function FlowSphereCanvas({ size = 288 }: FlowSphereCanvasProps) {
+export function FlowSphereCanvas({
+  size = 288,
+  paused = false,
+}: FlowSphereCanvasProps) {
   const reducedMotion = useReducedMotion() ?? false;
   const webCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const webViewRef = useRef<WebView<object>>(null);
+  const [appActive, setAppActive] = useState(() => AppState.currentState === 'active');
+  const effectivelyPaused = paused || !appActive;
   const nativeHtml = useMemo(
     () => buildNativeSphereHtml(reducedMotion),
     [reducedMotion],
   );
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      setAppActive(state === 'active');
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    webViewRef.current?.injectJavaScript(
+      `window.__callistoSetPaused&&window.__callistoSetPaused(${effectivelyPaused ? 'true' : 'false'});true;`,
+    );
+  }, [effectivelyPaused]);
 
   useEffect(() => {
     if (Platform.OS !== 'web') {
@@ -417,21 +451,45 @@ export function FlowSphereCanvas({ size = 288 }: FlowSphereCanvasProps) {
       typeof window !== 'undefined' &&
       Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
-    if (!reducedMotion && !systemReduced) {
+    const isHidden = () =>
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+    const startLoop = () => {
+      if (reducedMotion || systemReduced || effectivelyPaused || isHidden() || rafId !== null) {
+        return;
+      }
       const loop = () => {
+        if (effectivelyPaused || isHidden()) {
+          rafId = null;
+          return;
+        }
         t += 0.014;
         drawFlowSphereFrame(ctx, shells, FILAMENTS, t);
         rafId = window.requestAnimationFrame(loop);
       };
       rafId = window.requestAnimationFrame(loop);
-    }
+    };
 
-    return () => {
+    const stopLoop = () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
+        rafId = null;
       }
     };
-  }, [reducedMotion]);
+
+    const onVisibilityChange = () => {
+      if (isHidden()) stopLoop();
+      else startLoop();
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    startLoop();
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopLoop();
+    };
+  }, [reducedMotion, effectivelyPaused]);
 
   if (Platform.OS === 'web') {
     return (
@@ -462,6 +520,7 @@ export function FlowSphereCanvas({ size = 288 }: FlowSphereCanvasProps) {
       importantForAccessibility="no-hide-descendants"
     >
       <WebView<object>
+        ref={webViewRef}
         originWhitelist={['*']}
         source={{ html: nativeHtml }}
         style={styles.nativeWebView}

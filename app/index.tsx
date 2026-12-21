@@ -64,12 +64,15 @@ import {
   type PendingToolApproval,
 } from '@/agent';
 import {
+  clearThreadActiveBranch,
   extractGitHubRepoUrlFromText,
+  getPullRequestState,
   getRepoMetadata,
   getStagedPatchesForThread,
   parseGitHubRepoUrl,
   parseRepoFullName,
   registerCloudTools,
+  setThreadActiveBranch,
   type RepoContext,
   type StagedPatch,
 } from '@/cloud';
@@ -231,6 +234,7 @@ export default function CommandCanvasScreen() {
   const stickToBottomRef = useRef(true);
   const lastPromptRef = useRef<string | null>(null);
 
+  const [isScreenFocused, setIsScreenFocused] = useState(true);
   const [initialized, setInitialized] = useState(false);
   const [project, setProject] = useState<ProjectRecord | null>(null);
   const [projectId, setProjectId] = useState<string | null>(null);
@@ -267,6 +271,11 @@ export default function CommandCanvasScreen() {
   const [liveRun, setLiveRun] = useState<LiveRunSnapshot | null>(null);
 
   const [connectedChip, setConnectedChip] = useState<string | null>(null);
+  const [suggestedRepo, setSuggestedRepo] = useState<{
+    owner: string;
+    repo: string;
+    fullName: string;
+  } | null>(null);
   const [attachSheetOpen, setAttachSheetOpen] = useState(false);
   const [attachMode, setAttachMode] = useState<'menu' | 'repo' | 'snippet'>('menu');
   const [attachRepoDraft, setAttachRepoDraft] = useState('');
@@ -472,8 +481,10 @@ export default function CommandCanvasScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      setIsScreenFocused(true);
       void refreshConfigAndKey();
       return () => {
+        setIsScreenFocused(false);
         setTabBarHidden(false);
       };
     }, [refreshConfigAndKey, setTabBarHidden]),
@@ -589,19 +600,26 @@ export default function CommandCanvasScreen() {
       const meta = await getRepoMetadata(owner, repo).catch(() => null);
       const fullName = meta?.fullName ?? `${owner}/${repo}`;
       const defaultBranch = meta?.defaultBranch ?? 'main';
+      const repoIsPrivate = Boolean(meta?.isPrivate);
 
       const updated = await projectsRepo.updateProject(targetProject.id, {
         repoFullName: fullName,
         defaultBranch,
+        repoIsPrivate,
       });
       const nextProject: ProjectRecord = updated ?? {
         ...targetProject,
         repoFullName: fullName,
         defaultBranch,
+        repoIsPrivate,
       };
       setProject(nextProject);
       setProjectId(nextProject.id);
-      setConnectedChip(`Connected: ${fullName}`);
+      setConnectedChip(
+        repoIsPrivate
+          ? `Connected: ${fullName} (private) · Prompts may be used for training on free OpenRouter models`
+          : `Connected: ${fullName}`,
+      );
       return nextProject;
     },
     [project],
@@ -619,6 +637,19 @@ export default function CommandCanvasScreen() {
 
     let activeProject = projectOverride ?? project;
     const effectiveProjectId = activeProject?.id ?? projectId;
+
+    // Block starting an agent turn on a model that explicitly does not support tool calling.
+    const activeModelMeta =
+      routing.activeModel && routing.activeModel !== AUTO_FREE_MODEL_ID
+        ? cachedModels.find((m) => m.id === routing.activeModel)
+        : undefined;
+    if (activeModelMeta?.supportsTools === false) {
+      setErrorBanner(
+        `"${activeModelMeta.label}" does not support tool calling. Pick another model or switch to Auto (Best Free) to run an agent turn.`,
+      );
+      void haptics.warning();
+      return;
+    }
 
     let thread = activeThread;
     if (!thread) {
@@ -716,6 +747,44 @@ export default function CommandCanvasScreen() {
           }
         : null;
 
+      // Verify any active PR is still open at the start of a new turn; reuse its branch if open, else clear.
+      if (repoContext && activeProject?.activePrNumber && activeProject.activePrBranch) {
+        try {
+          const prState = await getPullRequestState(
+            repoContext.owner,
+            repoContext.repo,
+            activeProject.activePrNumber,
+          );
+          if (prState.state === 'open') {
+            setThreadActiveBranch(thread.id, {
+              branch: prState.headRef || activeProject.activePrBranch,
+              prNumber: activeProject.activePrNumber,
+              prUrl: prState.htmlUrl || activeProject.activePrUrl || undefined,
+              prTitle: prState.title || activeProject.activePrTitle || undefined,
+            });
+          } else {
+            clearThreadActiveBranch(thread.id);
+            if (effectiveProjectId) {
+              const cleared = await projectsRepo.updateProject(effectiveProjectId, {
+                activePrNumber: null,
+                activePrUrl: null,
+                activePrBranch: null,
+                activePrTitle: null,
+                activePrSha: null,
+              });
+              if (cleared) {
+                activeProject = cleared;
+                setProject(cleared);
+              }
+            }
+          }
+        } catch {
+          // If verification fails (e.g. offline), keep current thread state intact.
+        }
+      } else {
+        clearThreadActiveBranch(thread.id);
+      }
+
       let noCiMap: Record<string, boolean> = {};
       try {
         const rawNoCi = await settingsRepo.getSetting('noCiProjects');
@@ -730,6 +799,8 @@ export default function CommandCanvasScreen() {
       }
 
       registerCloudTools(registry, () => repoContext, {
+        commitStraightToMain: () => Boolean(activeProject?.commitStraightToMain),
+        getPlanSummary: () => trimmed,
         onPatchProposed(patch) {
           setStagedPatches(getStagedPatchesForThread(thread.id));
           appendLog(
@@ -738,13 +809,37 @@ export default function CommandCanvasScreen() {
             0.72,
           );
         },
-        onCommitCompleted(commitSha, _commitUrl, filesChanged) {
+        onCommitCompleted(commitSha, _commitUrl, filesChanged, meta) {
           setStagedPatches(getStagedPatchesForThread(thread.id));
-          appendLog(
-            `Committed ${filesChanged} file(s) (${commitSha.slice(0, 7)}) to ${repoContext?.branch ?? 'branch'}`,
-            'checks',
-            0.85,
-          );
+          if (meta?.prNumber && meta.prUrl && effectiveProjectId) {
+            void projectsRepo
+              .updateProject(effectiveProjectId, {
+                activePrNumber: meta.prNumber,
+                activePrUrl: meta.prUrl,
+                activePrBranch: meta.branch,
+                activePrTitle: meta.title ?? null,
+                activePrSha: commitSha,
+              })
+              .then((updated) => {
+                if (updated) {
+                  setProject(updated);
+                }
+              })
+              .catch(() => {
+                // Best-effort persistence of active PR metadata.
+              });
+            appendLog(
+              `Opened PR #${meta.prNumber} (${commitSha.slice(0, 7)}) on ${meta.branch}`,
+              'checks',
+              0.85,
+            );
+          } else {
+            appendLog(
+              `Committed ${filesChanged} file(s) (${commitSha.slice(0, 7)}) to ${meta?.branch ?? repoContext?.branch ?? 'branch'}`,
+              'checks',
+              0.85,
+            );
+          }
         },
         noCiDetected() {
           return projectId ? Boolean(noCiMap[projectId]) : false;
@@ -953,18 +1048,10 @@ export default function CommandCanvasScreen() {
       ? `Attached context (${attachedSnippet.label}):\n\`\`\`\n${attachedSnippet.content}\n\`\`\`\n\n${rawTrimmed || 'Analyze the attached context.'}`
       : rawTrimmed;
 
-    // Auto-detect GitHub repo URL in chat and connect it on the same turn.
-    let projectOverride: ProjectRecord | null = null;
+    // Detect GitHub repo URL in chat text and offer a one-tap connect chip instead of auto-connecting.
     const detectedRepo = extractGitHubRepoUrlFromText(rawTrimmed);
-    if (detectedRepo) {
-      try {
-        projectOverride = await connectRepoFromUrl(
-          detectedRepo.owner,
-          detectedRepo.repo,
-        );
-      } catch {
-        // Non-fatal: continue sending prompt even if metadata lookup failed.
-      }
+    if (detectedRepo && project?.repoFullName !== detectedRepo.fullName) {
+      setSuggestedRepo(detectedRepo);
     }
 
     if (!approvedSpec && detectUiBuildPrompt(finalPrompt)) {
@@ -979,7 +1066,7 @@ export default function CommandCanvasScreen() {
 
     setPromptText('');
     setAttachedSnippet(null);
-    await executeSend(finalPrompt, approvedSpec, projectOverride);
+    await executeSend(finalPrompt, approvedSpec, null);
   };
 
   const handleOpenAttachSheet = () => {
@@ -1122,6 +1209,7 @@ export default function CommandCanvasScreen() {
   if (showWelcome) {
     return (
       <WelcomeConnectView
+        paused={!isScreenFocused}
         onComplete={() => {
           setWelcomeDismissed(true);
           setTabBarHidden(false);
@@ -1208,7 +1296,36 @@ export default function CommandCanvasScreen() {
           </View>
         ) : null}
 
-        {/* Subtle inline confirmation chip when a GitHub repo is auto-connected */}
+        {/* One-tap prompt chip when a GitHub repo URL appears in chat */}
+        {suggestedRepo ? (
+          <View style={styles.connectedChipWrap}>
+            <View style={[styles.connectedChip, innerEdgeHighlight]}>
+              <Link2 size={12} strokeWidth={2} color={colors.textPrimary} />
+              <Pressable
+                onPress={() => {
+                  const target = suggestedRepo;
+                  setSuggestedRepo(null);
+                  void connectRepoFromUrl(target.owner, target.repo);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={`Connect ${suggestedRepo.fullName}`}
+              >
+                <Text style={styles.connectedChipText} numberOfLines={1}>
+                  {`Connect ${suggestedRepo.fullName}?`}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={() => setSuggestedRepo(null)}
+                hitSlop={8}
+                accessibilityLabel="Dismiss connect repo suggestion"
+              >
+                <X size={12} strokeWidth={2} color={colors.textMuted} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Subtle inline confirmation chip when a GitHub repo is connected */}
         {connectedChip ? (
           <View style={styles.connectedChipWrap}>
             <View style={[styles.connectedChip, innerEdgeHighlight]}>
@@ -1260,7 +1377,7 @@ export default function CommandCanvasScreen() {
         {/* Living Command Canvas OR Message Feed */}
         {visibleMessages.length === 0 && !streaming ? (
           <View style={styles.emptyMain}>
-            <WaveMeshCanvas height={144} />
+            <WaveMeshCanvas height={144} paused={!isScreenFocused} />
 
             <Text style={styles.emptyHeadline}>What are we building?</Text>
 
@@ -1528,6 +1645,7 @@ export default function CommandCanvasScreen() {
         visible={modelPickerOpen}
         activeProvider={routing.activeProvider}
         activeModel={routing.activeModel}
+        isPrivateRepo={Boolean(project?.repoIsPrivate)}
         onClose={() => setModelPickerOpen(false)}
         onSelect={(provider, modelId) => {
           void handleSelectModel(provider, modelId);

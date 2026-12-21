@@ -42,6 +42,7 @@ type SheetMode = 'openrouter' | 'github' | 'repo_url' | null;
 
 export interface WelcomeConnectViewProps {
   onComplete: () => void;
+  paused?: boolean;
 }
 
 function parseRepoInput(raw: string): { repoFullName: string } | null {
@@ -124,7 +125,10 @@ function FloatingPillButton({
   );
 }
 
-export function WelcomeConnectView({ onComplete }: WelcomeConnectViewProps) {
+export function WelcomeConnectView({
+  onComplete,
+  paused = false,
+}: WelcomeConnectViewProps) {
   const insets = useSafeAreaInsets();
   const reducedMotion = useReducedMotion();
   const [sheetMode, setSheetMode] = useState<SheetMode>(null);
@@ -276,7 +280,7 @@ export function WelcomeConnectView({ onComplete }: WelcomeConnectViewProps) {
 
         {/* Center 4D Orbital Particle Sphere */}
         <View style={styles.stage} accessibilityLabel="Kinetic particle sphere">
-          <FlowSphereCanvas size={288} />
+          <FlowSphereCanvas size={288} paused={paused} />
         </View>
 
         {/* Floating Borderless CTAs */}

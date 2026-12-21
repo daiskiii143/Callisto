@@ -113,6 +113,13 @@ export interface ProjectRecord {
   defaultBranch: string;
   agentRules: string;
   previewUrl: string | null;
+  commitStraightToMain: boolean;
+  repoIsPrivate: boolean;
+  activePrNumber: number | null;
+  activePrUrl: string | null;
+  activePrBranch: string | null;
+  activePrTitle: string | null;
+  activePrSha: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -124,6 +131,13 @@ export interface CreateProjectInput {
   defaultBranch?: string;
   agentRules?: string;
   previewUrl?: string | null;
+  commitStraightToMain?: boolean;
+  repoIsPrivate?: boolean;
+  activePrNumber?: number | null;
+  activePrUrl?: string | null;
+  activePrBranch?: string | null;
+  activePrTitle?: string | null;
+  activePrSha?: string | null;
 }
 
 export interface UpdateProjectInput {
@@ -132,6 +146,13 @@ export interface UpdateProjectInput {
   defaultBranch?: string;
   agentRules?: string;
   previewUrl?: string | null;
+  commitStraightToMain?: boolean;
+  repoIsPrivate?: boolean;
+  activePrNumber?: number | null;
+  activePrUrl?: string | null;
+  activePrBranch?: string | null;
+  activePrTitle?: string | null;
+  activePrSha?: string | null;
 }
 
 export interface ThreadRecord {

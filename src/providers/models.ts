@@ -12,6 +12,8 @@ export interface ModelOption {
   provider: ProviderId;
   isFree?: boolean;
   supportsTools?: boolean;
+  /** False only when the catalog explicitly guarantees zero data retention / no training. */
+  allowsTraining?: boolean;
   contextLength?: number;
   description?: string;
 }

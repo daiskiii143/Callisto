@@ -205,10 +205,16 @@ export default function WorkspaceScreen() {
       const updated = await projectsRepo.updateProject(project.id, {
         repoFullName: repo.fullName,
         defaultBranch: repo.defaultBranch,
+        repoIsPrivate: repo.isPrivate,
       });
       if (updated) {
         setProject(updated);
         setShowUrlForm(false);
+        if (repo.isPrivate) {
+          setStatusNote(
+            `Connected ${repo.fullName} (private). Prompts may be used for training on free OpenRouter models.`,
+          );
+        }
         await loadRepoData(updated, hasPat);
       }
     } catch (error) {
@@ -235,20 +241,27 @@ export default function WorkspaceScreen() {
       const meta = await getRepoMetadata(parsed.owner, parsed.repo).catch(() => null);
       const fullName = meta?.fullName ?? parsed.fullName;
       const defaultBranch = meta?.defaultBranch ?? 'main';
+      const repoIsPrivate = Boolean(meta?.isPrivate);
 
       const updated = await projectsRepo.updateProject(targetProject.id, {
         repoFullName: fullName,
         defaultBranch,
+        repoIsPrivate,
       });
       const nextProject: ProjectRecord = updated ?? {
         ...targetProject,
         repoFullName: fullName,
         defaultBranch,
+        repoIsPrivate,
       };
       setProject(nextProject);
       setRepoUrlDraft('');
       setShowUrlForm(false);
-      setStatusNote(`Connected ${fullName} · ${defaultBranch}`);
+      setStatusNote(
+        repoIsPrivate
+          ? `Connected ${fullName} (private) · ${defaultBranch} — Prompts may be used for training on free OpenRouter models.`
+          : `Connected ${fullName} · ${defaultBranch}`,
+      );
       void haptics.success();
       await loadRepoData(nextProject, hasPat);
     } catch (error) {

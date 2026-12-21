@@ -366,3 +366,86 @@ Closes remaining edit-safety, CI polling, and release-build gaps (no UI theme ch
    - Removed unused `clearStagedPatchesForThread` export.
 9. **Unit tests (`tests/`)**:
    - Added tests for mixed line endings (`tests/patcher.test.ts`), stacked patches, duplicate paths, and `creates` 404/exists checks (`tests/stagedPatches.test.ts`), plus 2-poll green stability, deployment polling cadence, and deployment failure reporting (`tests/ciCore.test.ts`). All **18/18 tests pass** alongside `npx tsc --noEmit`.
+
+---
+
+## 14. Phase 3 changes
+
+Implements PR-first commits, cached repo search tools, the patch ladder, model trust guardrails, placeholder app assets, and paused particle canvases (no UI theme or design-system rewrites):
+
+1. **PR-first commits (`src/cloud/prCore.ts`, `src/cloud/github.ts`, `src/cloud/tools.ts`, `src/storage/schema.ts`, `src/storage/repositories/projectsRepo.ts`, `app/control.tsx`, `app/preview.tsx`, `app/index.tsx`)**:
+   - SQLite migration v3 adds `commit_straight_to_main` (default `0` / OFF), `repo_is_private`, and active PR metadata columns (`active_pr_number`, `active_pr_url`, `active_pr_branch`, `active_pr_title`, `active_pr_sha`) to `projects`.
+   - `commit_repo_changes` creates branch `callisto/<short-slug>-<4 char id>` from the default branch head, commits atomically there, opens a pull request (title = commit message, body = changed files + plan), and returns `{ prUrl, sha }`.
+   - `wait_for_ci` polls the commit/branch `sha` returned by `commit_repo_changes`.
+   - Added per-project **"Commit straight to main"** switch in Control Hub (default OFF). When ON, commits go directly to the default branch.
+   - Preview tab surfaces the active PR with **Merge** (squash merge via API) and **Close** (closes PR and deletes branch) buttons, both gated by confirmation alerts.
+2. **Search tools (`src/cloud/searchCore.ts`, `src/storage/repositories/blobCacheRepo.ts`, `src/cloud/tools.ts`, `src/agent/rules.ts`)**:
+   - Added read-level, no-approval tools `glob_repo(pattern)` and `grep_repo(pattern, glob?, maxResults=50)`.
+   - Fetches and caches the recursive git tree once per head SHA; caches text blobs under 200 KB by blob SHA in SQLite (`repo_blobs`).
+   - `grep_repo` runs over cached text only, reports how many files could not be scanned, returns `path:line: context`, and caps total output at 8 KB.
+   - Updated `CALLISTO_CORE_IDENTITY` in `src/agent/rules.ts` to search with `glob_repo` / `grep_repo` before reading whole files.
+3. **Patch ladder (`src/cloud/patcher.ts`)**:
+   - Step 1: exact match (rejects ambiguous matches).
+   - Step 2: whitespace-tolerant match (collapses runs of spaces/tabs, ignores trailing whitespace; rejects ambiguous matches).
+   - Step 3: fails with the 3 nearest lines by Dice-bigram similarity so the model can retry.
+   - Preserves CRLF normalization/restoration and mixed line-ending rejection.
+4. **Model trust (`src/providers/models.ts`, `src/components/ModelPickerSheet.tsx`, `app/control.tsx`, `app/workspace.tsx`, `app/index.tsx`)**:
+   - Free OpenRouter models display `"Prompts may be used for training"` in `ModelPickerSheet` unless explicitly marked `allowsTraining: false`.
+   - Connecting a private repo persists `repoIsPrivate` and re-displays the training warning across Control, Workspace, Command Canvas, and the model picker banner.
+   - Starting an agent turn on a model whose `supportsTools` is `false` is blocked with a clear plain-language error banner.
+5. **Polish (`assets/`, `app.json`, `src/components/FlowSphereCanvas.tsx`, `src/components/WaveMeshCanvas.tsx`, `src/components/WelcomeConnectView.tsx`, `app/index.tsx`)**:
+   - Generated obsidian (`#060608`) placeholder PNGs for `assets/icon.png`, `assets/adaptive-icon.png`, and `assets/splash.png`, referenced in `app.json`, with `assets/TODO_ART.md` noting final art specs.
+   - `FlowSphereCanvas` and `WaveMeshCanvas` accept `paused` (wired to screen focus via `useFocusEffect`) and listen to `AppState` / `document.visibilityState` to cancel and resume `requestAnimationFrame` cleanly.
+6. **Tests & verification (`tests/patcher.test.ts`, `tests/prCore.test.ts`)**:
+   - Added unit tests for the whitespace-tolerant patch ladder, ambiguous tolerant matches, 3 nearest-line diagnostics, CRLF preservation, `buildCallistoBranchName`, `buildPrBody`, `matchGlob`, `grepOverCachedFiles`, and `capOutputUtf8`.
+   - `tsc --noEmit` passed with 0 errors and `npm test` passed **30/30 tests**.
+
+---
+
+## 15. Phase 3.5 changes
+
+Fixes to Phase 3 (no UI theme changes):
+
+1. **Lazy blob prefetch for `grep_repo` (`src/cloud/searchCore.ts`, `src/cloud/tools.ts`)**:
+   - Added `isBinaryLikePath` and `prefetchMissingBlobs` (concurrency `6`, max `150` blobs per call, abortable via `AbortSignal`, skips files `> 200 KB` and binary-looking paths, saves each fetched text blob to `blobCacheRepo`).
+   - `grep_repo` prefetches missing blobs before scanning on a fresh repo and reports `"scanned N of M files; narrow with glob"` whenever more files remain unfetched.
+2. **One PR per turn & follow-up reuse (`src/cloud/prFlow.ts`, `src/cloud/github.ts`, `src/cloud/tools.ts`, `app/index.tsx`, `app/preview.tsx`)**:
+   - Added in-memory per-thread `activeBranch` state (`getThreadActiveBranch`, `setThreadActiveBranch`, `clearThreadActiveBranch`, `clearActiveBranchByName`).
+   - First commit in a turn creates `callisto/<slug>-<id>` and opens a PR; subsequent commits in the same turn reuse that branch and do **not** open another PR.
+   - `list_repo_files`, `glob_repo`, `grep_repo`, `read_repo_file`, `propose_file_patch`, `check_ci_status`, and create/patch validation read from `activeBranch` when set, else the default branch (`wait_for_ci` polls the commit `sha`).
+   - At the start of a new turn, `getPullRequestState` verifies whether the project's active PR is still open; if open, its branch is reused, otherwise the active PR and thread branch are cleared.
+   - Merge/Close in the Preview tab calls `clearActiveBranchByName` to clear the thread's `activeBranch`.
+3. **Cleanup on failure (`src/cloud/prFlow.ts`, `src/cloud/tools.ts`)**:
+   - If `commitFilesAtomic` throws after creating a new branch, `deleteBranch` runs (best effort) and returns a clear error.
+   - If the commit succeeds but `createPullRequest` throws, the branch is kept and its name is returned so the model can retry only the PR step.
+4. **One-tap repo suggestion chip (`app/index.tsx`)**:
+   - Removed automatic repo connection when a GitHub URL appears in chat text; replaced with a one-tap `"Connect owner/repo?"` chip above the composer.
+5. **Tests & verification (`tests/phase35.test.ts`)**:
+   - Added tests for `prefetchMissingBlobs` (concurrency cap, binary/oversized skip, `maxBlobs` remaining count, abort), single-PR branch reuse within a turn, branch deletion on commit failure, keeping branch on PR-creation failure, and `clearActiveBranchByName`.
+   - `tsc --noEmit` passed with 0 errors and `npm test` passed **37/37 tests**.
+
+---
+
+## 16. Phase 4a changes
+
+Added the standalone pure-Node "deep mode" runner (`runner/`) and closed Phase 3.5 leftovers (no app UI changes):
+
+0. **Phase 3.5 leftovers (`src/cloud/prFlow.ts`, `src/cloud/tools.ts`)**:
+   - Added `open_pull_request` tool: opens a PR for the thread's `activeBranch` when `prNumber` is missing (title = last commit message, body via `buildPrBody`) and stores `prNumber` / `prUrl`.
+   - Updated `commitWithPrFlow`'s reused-branch path to open the PR when `existingActiveBranch` has no `prNumber`.
+   - `grep_repo` caps blob prefetch at `20` blobs per call when no GitHub PAT is saved and notes that cap in the result summary.
+1. **Standalone runner (`runner/src/`)**:
+   - Own `runner/package.json` and `runner/tsconfig.json` (zero Expo/RN imports; excluded from root `tsconfig.json`).
+   - `config.ts`: reads `task`, `mode` (`plan|build`), `provider`, `model`, optional `base_url`, `max_steps` (default 25), and secret `CALLISTO_MODEL_KEY`.
+   - `llm.ts`: non-streaming OpenAI-compatible chat completions with tool calling (`openrouter`, `groq`, `openai`, `gemini`, `custom`). Returns a clear error for `anthropic` (out of scope for 4a).
+   - `patcher.ts`: pure Node copy of `src/cloud/patcher.ts` kept in strict sync by parity tests.
+   - `safety.ts`: secret masking (`maskSecrets`), subprocess env sanitization (`sanitizeEnv` strips `CALLISTO_MODEL_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, and matching values), and defense-in-depth `bash` deny-list (`rm -rf /`, `curl|sh`, `env`/`printenv`/`set`, `~/.ssh`, `/proc/*/environ`, secret references).
+   - `checks.ts` & `tools.ts`: `glob`, `grep` (skips `.git`/`node_modules`), `read_file`, `edit_file` (runs fast `tsc --noEmit` if `tsconfig.json` exists), `write_file`, `bash` (sanitized env, 120s timeout, 16 KB output cap), and `run_checks` (`tsc`, `lint`, `test`, `build` from `package.json`).
+   - `status.ts`, `git.ts`, `agent.ts`, `index.ts`: plan mode (read-only, writes `.callisto/plan.md`), build mode (reads `plan.md` if present, works on `callisto/<slug>-<id>`, max 3 repair loops per failing check, writes masked `.callisto/status.json` every step, pushes every 3 steps and at end, opens PR with `GITHUB_TOKEN` and prints the exact `"Allow GitHub Actions to create and approve pull requests"` guidance on 403).
+2. **Action, workflow template & README (`runner/action.yml`, `runner/dist/index.cjs`, `templates/callisto-agent.yml`, `runner/README.md`)**:
+   - `runner/action.yml` targets **`node24`** (current standard GitHub Actions JS runtime; runner v2.327.1+) pointing to bundled `dist/index.cjs` (40.6 KB built via `esbuild`).
+   - `templates/callisto-agent.yml` exposes `workflow_dispatch` inputs with minimal permissions (`contents: write`, `pull-requests: write`).
+   - `runner/README.md` documents the 3 manual setup steps, notes that the `bash` deny-list is defense in depth (not a sandbox), and notes that PRs opened with `GITHUB_TOKEN` do not trigger other workflows.
+3. **Tests & verification (`runner/tests/runner.test.ts`, `tests/phase35.test.ts`)**:
+   - App: `tsc --noEmit` passed with 0 errors; `npm test` passed **38/38 tests**.
+   - Runner: `tsc --noEmit` passed with 0 errors; `npm test` passed **8/8 tests** (allow/deny list, env sanitization in real child process, secret masking & `status.json`, anthropic guard, patch ladder parity, step limit, and mock LLM HTTP server 3-step end-to-end edit in a temp git repo); `npm run build` bundled `runner/dist/index.cjs` cleanly.

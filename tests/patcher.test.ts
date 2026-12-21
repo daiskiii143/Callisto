@@ -59,3 +59,58 @@ test('applySearchReplacePatch rejects files with mixed LF and CRLF endings', () 
     assert.equal(result.error, 'File has mixed line endings; edit manually.');
   }
 });
+
+test('applySearchReplacePatch falls back to whitespace-tolerant match when unique', () => {
+  const original = 'function greet() {   \n  return   "hello";\t \n}\n';
+  const result = applySearchReplacePatch(original, [
+    { search: 'function greet() {\n return "hello";\n}', replace: 'function greet() {\n  return "hi";\n}' },
+  ]);
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.content, 'function greet() {\n  return "hi";\n}\n');
+  }
+});
+
+test('applySearchReplacePatch rejects ambiguous whitespace-tolerant matches', () => {
+  const original = 'const  x =   1;\nconst x   = 1;\t\n';
+  const result = applySearchReplacePatch(original, [
+    { search: 'const x = 1;', replace: 'const x = 2;' },
+  ]);
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.match(result.error, /whitespace-tolerant match is ambiguous/i);
+    assert.equal(result.matchCount, 2);
+  }
+});
+
+test('applySearchReplacePatch reports 3 nearest lines when patch cannot be found', () => {
+  const original = [
+    'import React from "react";',
+    'export function calculateTotal(items) {',
+    '  const subtotal = items.reduce((a, b) => a + b, 0);',
+    '  const discount = calculateDiscount(subtotal);',
+    '  return subtotal - discount;',
+    '}',
+  ].join('\n');
+  const result = applySearchReplacePatch(original, [
+    { search: 'const totalDiscount = calcDiscount(sub);', replace: 'const totalDiscount = 0;' },
+  ]);
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.match(result.error, /Nearest lines:/);
+    const lineRefs = result.error.match(/  L\d+:/g) ?? [];
+    assert.equal(lineRefs.length, 3);
+    assert.match(result.error, /calculateDiscount/);
+  }
+});
+
+test('applySearchReplacePatch preserves CRLF on whitespace-tolerant match', () => {
+  const original = 'alpha  =   1;\r\nbeta = 2;\r\n';
+  const result = applySearchReplacePatch(original, [
+    { search: 'alpha = 1;', replace: 'alpha = 10;' },
+  ]);
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.content, 'alpha = 10;\r\nbeta = 2;\r\n');
+  }
+});

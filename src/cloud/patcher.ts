@@ -41,11 +41,152 @@ function hasMixedLineEndings(text: string): boolean {
   return withoutCrlf.includes('\n');
 }
 
+function normalizeLineWhitespace(line: string): string {
+  // Collapse runs of spaces/tabs and ignore trailing whitespace.
+  return line.replace(/[ \t]+$/g, '').replace(/[ \t]+/g, ' ');
+}
+
+interface LineSpan {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function splitLineSpans(text: string): LineSpan[] {
+  const spans: LineSpan[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '\n') {
+      spans.push({ start, end: i, text: text.slice(start, i) });
+      start = i + 1;
+    }
+  }
+  spans.push({ start, end: text.length, text: text.slice(start) });
+  return spans;
+}
+
+function findWhitespaceTolerantMatches(
+  haystack: string,
+  needle: string,
+): Array<{ start: number; end: number }> {
+  const needleHasTrailingNewline = needle.endsWith('\n');
+  const rawNeedleLines = needleHasTrailingNewline
+    ? needle.slice(0, -1).split('\n')
+    : needle.split('\n');
+  const normNeedleLines = rawNeedleLines.map(normalizeLineWhitespace);
+  const windowSize = normNeedleLines.length;
+  if (windowSize === 0) {
+    return [];
+  }
+
+  const spans = splitLineSpans(haystack);
+  if (spans.length < windowSize) {
+    return [];
+  }
+
+  const normHaystackLines = spans.map((span) => normalizeLineWhitespace(span.text));
+  const matches: Array<{ start: number; end: number }> = [];
+
+  for (let i = 0; i <= normHaystackLines.length - windowSize; i += 1) {
+    let matched = true;
+    for (let j = 0; j < windowSize; j += 1) {
+      if (normHaystackLines[i + j] !== normNeedleLines[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (!matched) {
+      continue;
+    }
+
+    const first = spans[i];
+    const last = spans[i + windowSize - 1];
+    if (!first || !last) {
+      continue;
+    }
+    const end =
+      needleHasTrailingNewline && last.end < haystack.length
+        ? last.end + 1
+        : last.end;
+    matches.push({ start: first.start, end });
+  }
+
+  return matches;
+}
+
+function lineSimilarity(a: string, b: string): number {
+  const left = normalizeLineWhitespace(a).trim().toLowerCase();
+  const right = normalizeLineWhitespace(b).trim().toLowerCase();
+  if (!left && !right) return 1;
+  if (!left || !right) return 0;
+  if (left === right) return 1;
+
+  // Dice coefficient over character bigrams (fast and bounded on mobile).
+  if (left.length < 2 || right.length < 2) {
+    return left.includes(right) || right.includes(left) ? 0.5 : 0;
+  }
+
+  const bigrams = new Map<string, number>();
+  for (let i = 0; i < left.length - 1; i += 1) {
+    const bg = left.slice(i, i + 2);
+    bigrams.set(bg, (bigrams.get(bg) ?? 0) + 1);
+  }
+
+  let intersection = 0;
+  for (let i = 0; i < right.length - 1; i += 1) {
+    const bg = right.slice(i, i + 2);
+    const count = bigrams.get(bg) ?? 0;
+    if (count > 0) {
+      bigrams.set(bg, count - 1);
+      intersection += 1;
+    }
+  }
+
+  const base = (2 * intersection) / (left.length - 1 + (right.length - 1));
+  const substringBoost =
+    left.includes(right) || right.includes(left) ? 0.12 : 0;
+  return Math.min(1, base + substringBoost);
+}
+
+export function findNearestLines(
+  content: string,
+  search: string,
+  limit = 3,
+): Array<{ line: number; text: string; score: number }> {
+  const queryLine =
+    search
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .find((line) => line.trim().length > 0) ?? search;
+
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const scored: Array<{ line: number; text: string; score: number }> = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const text = lines[i] ?? '';
+    if (!text.trim()) {
+      continue;
+    }
+    scored.push({
+      line: i + 1,
+      text,
+      score: lineSimilarity(text, queryLine),
+    });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.line - b.line);
+  return scored.slice(0, limit);
+}
+
 /**
- * Strictly applies exact search-and-replace patches.
+ * Applies search-and-replace patches using a 3-step ladder:
+ * 1. Exact match
+ * 2. Whitespace-tolerant match (collapse runs of spaces/tabs, ignore trailing whitespace)
+ * 3. Error including the 3 nearest lines by similarity for retry
+ *
  * Normalizes CRLF to LF for matching and restores CRLF in the output when the
  * original file used CRLF. Fails loudly without mutating content if the file
- * has mixed line endings or any search block is empty, missing, or ambiguous.
+ * has mixed line endings or any match is empty, missing, or ambiguous.
  */
 export function applySearchReplacePatch(
   originalContent: string,
@@ -86,15 +227,8 @@ export function applySearchReplacePatch(
     const search = normalizeToLf(patch.search);
     const replace = normalizeToLf(patch.replace);
 
+    // Step 1: exact match
     const matchCount = countExactOccurrences(current, search);
-    if (matchCount === 0) {
-      return {
-        ok: false,
-        error: `Patch #${i + 1} search block not found: "${clipSnippet(search)}"`,
-        failedPatchIndex: i,
-        matchCount: 0,
-      };
-    }
     if (matchCount > 1) {
       return {
         ok: false,
@@ -104,12 +238,53 @@ export function applySearchReplacePatch(
       };
     }
 
-    const idx = current.indexOf(search);
-    // Slice concatenation keeps literal tokens like "$&" intact.
-    current =
-      current.slice(0, idx) +
-      replace +
-      current.slice(idx + search.length);
+    if (matchCount === 1) {
+      const idx = current.indexOf(search);
+      // Slice concatenation keeps literal tokens like "$&" intact.
+      current =
+        current.slice(0, idx) +
+        replace +
+        current.slice(idx + search.length);
+      continue;
+    }
+
+    // Step 2: whitespace-tolerant match
+    const tolerantMatches = findWhitespaceTolerantMatches(current, search);
+    if (tolerantMatches.length > 1) {
+      return {
+        ok: false,
+        error: `Patch #${i + 1} whitespace-tolerant match is ambiguous (matched ${tolerantMatches.length} locations): "${clipSnippet(search)}"`,
+        failedPatchIndex: i,
+        matchCount: tolerantMatches.length,
+      };
+    }
+
+    if (tolerantMatches.length === 1) {
+      const span = tolerantMatches[0];
+      if (span) {
+        current =
+          current.slice(0, span.start) +
+          replace +
+          current.slice(span.end);
+        continue;
+      }
+    }
+
+    // Step 3: fail with the 3 nearest lines by similarity
+    const nearest = findNearestLines(current, search, 3);
+    const nearestBlock =
+      nearest.length > 0
+        ? `\nNearest lines:\n${nearest
+            .map((entry) => `  L${entry.line}: ${entry.text}`)
+            .join('\n')}`
+        : '';
+
+    return {
+      ok: false,
+      error: `Patch #${i + 1} search block not found: "${clipSnippet(search)}"${nearestBlock}`,
+      failedPatchIndex: i,
+      matchCount: 0,
+    };
   }
 
   return {

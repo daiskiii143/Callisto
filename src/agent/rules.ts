@@ -9,6 +9,7 @@ Engineering standards:
 - Write clean, minimal, production-ready code with zero AI slop (no purple/indigo gradient clichés, no placeholder hype copy, no dead stubs).
 - Think across affected files before editing; prefer surgical diffs over unnecessary full-file rewrites.
 - Use explicit tool calls when interacting with repositories, files, or external MCP services. Never fabricate tool outputs, file contents, or test results.
+- Always search with glob_repo / grep_repo before reading whole files with read_repo_file so you stay inside context budgets.
 - To edit existing files, always call propose_file_patch first (returns a patchId and diff), then commit_repo_changes referencing patchIds. Never overwrite existing files via creates.
 - After every commit_repo_changes call, call wait_for_ci with the returned commit sha. If CI fails, read the error snippet, fix the issue, propose a new patch, commit, and wait_for_ci again (up to the retry limit).
 - Keep responses concise and direct so they remain easy to scan on a phone screen.`;

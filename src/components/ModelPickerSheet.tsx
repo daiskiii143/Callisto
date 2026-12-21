@@ -53,6 +53,8 @@ export interface ModelPickerSheetProps {
   onSelect: (provider: ProviderId, modelId: string) => void;
   /** Optionally restrict switcher to the currently selected provider. */
   lockProvider?: boolean;
+  /** When true, highlights the prompt-training warning for connected private repos. */
+  isPrivateRepo?: boolean;
 }
 
 function formatUpdatedAge(updatedAt: number | null): string | null {
@@ -85,6 +87,7 @@ export function ModelPickerSheet({
   onClose,
   onSelect,
   lockProvider = false,
+  isPrivateRepo = false,
 }: ModelPickerSheetProps) {
   const insets = useSafeAreaInsets();
   const [selectedProvider, setSelectedProvider] = useState<ProviderId>(activeProvider);
@@ -330,6 +333,13 @@ export function ModelPickerSheet({
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
           >
+            {isPrivateRepo && selectedProvider === 'openrouter' ? (
+              <View style={styles.privateRepoBanner}>
+                <Text style={styles.privateRepoBannerText}>
+                  Private repo connected. Prompts may be used for training on free OpenRouter models.
+                </Text>
+              </View>
+            ) : null}
             {filteredModels.map((item, idx) => {
               const isSelected =
                 selectedProvider === activeProvider &&
@@ -337,6 +347,10 @@ export function ModelPickerSheet({
                   (item.id === AUTO_FREE_MODEL_ID && !activeModel.trim()));
               const isLast = idx === filteredModels.length - 1;
               const subText = getVendorLabel(item);
+              const showTrainingNotice =
+                item.provider === 'openrouter' &&
+                Boolean(item.isFree) &&
+                item.allowsTraining !== false;
 
               return (
                 <Pressable
@@ -362,6 +376,11 @@ export function ModelPickerSheet({
                     {subText ? (
                       <Text style={styles.modelSub} numberOfLines={1}>
                         {subText}
+                      </Text>
+                    ) : null}
+                    {showTrainingNotice ? (
+                      <Text style={styles.trainingLabel} numberOfLines={1}>
+                        Prompts may be used for training
                       </Text>
                     ) : null}
                   </View>
@@ -602,6 +621,28 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 16,
     color: colors.textMuted,
+    includeFontPadding: false,
+  },
+  trainingLabel: {
+    fontSize: 11,
+    lineHeight: 14,
+    color: colors.statusWarning,
+    includeFontPadding: false,
+  },
+  privateRepoBanner: {
+    marginHorizontal: spacing.md,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: layout.borderWidth,
+    borderColor: 'rgba(245, 158, 11, 0.32)',
+    backgroundColor: 'rgba(245, 158, 11, 0.08)',
+  },
+  privateRepoBannerText: {
+    fontSize: 12,
+    lineHeight: 16,
+    color: colors.statusWarning,
     includeFontPadding: false,
   },
   checkSlot: {

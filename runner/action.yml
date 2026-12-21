@@ -1,0 +1,33 @@
+name: 'Callisto Deep Mode'
+description: 'Run Callisto autonomous plan/build agent inside GitHub Actions with sanitized bash execution and PR-first output.'
+branding:
+  icon: 'terminal'
+  color: 'gray-dark'
+
+inputs:
+  task:
+    description: 'Task prompt for Callisto Deep Mode.'
+    required: true
+  mode:
+    description: 'Execution mode: plan (read-only, writes .callisto/plan.md) or build.'
+    required: false
+    default: 'build'
+  provider:
+    description: 'OpenAI-compatible provider: openrouter | groq | openai | gemini | custom.'
+    required: false
+    default: 'openrouter'
+  model:
+    description: 'Model ID to call.'
+    required: true
+  base_url:
+    description: 'Optional base URL override for custom OpenAI-compatible endpoints.'
+    required: false
+    default: ''
+  max_steps:
+    description: 'Maximum agent reasoning/tool steps (default 25).'
+    required: false
+    default: '25'
+
+runs:
+  using: 'node24'
+  main: 'dist/index.cjs'

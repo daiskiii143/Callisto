@@ -41,3 +41,4 @@ export * as projectsRepo from './repositories/projectsRepo';
 export * as threadsRepo from './repositories/threadsRepo';
 export * as messagesRepo from './repositories/messagesRepo';
 export * as checkpointsRepo from './repositories/checkpointsRepo';
+export * as blobCacheRepo from './repositories/blobCacheRepo';

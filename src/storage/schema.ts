@@ -88,6 +88,25 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE messages ADD COLUMN tool_name TEXT;
     `,
   },
+  {
+    version: 3,
+    sql: `
+      ALTER TABLE projects ADD COLUMN commit_straight_to_main INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE projects ADD COLUMN repo_is_private INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE projects ADD COLUMN active_pr_number INTEGER;
+      ALTER TABLE projects ADD COLUMN active_pr_url TEXT;
+      ALTER TABLE projects ADD COLUMN active_pr_branch TEXT;
+      ALTER TABLE projects ADD COLUMN active_pr_title TEXT;
+      ALTER TABLE projects ADD COLUMN active_pr_sha TEXT;
+
+      CREATE TABLE IF NOT EXISTS repo_blobs (
+        sha TEXT PRIMARY KEY NOT NULL,
+        size INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `,
+  },
 ] as const;
 
 export const SCHEMA_VERSION =

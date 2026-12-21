@@ -5,6 +5,7 @@ import type {
   AtomicCommitResult,
   AtomicFileChange,
   GitHubFileContent,
+  GitHubPullRequestResult,
   GitHubRepoSummary,
   GitHubRepoTreeResult,
   GitHubTreeEntry,
@@ -622,6 +623,218 @@ export async function commitFilesAtomic(
       `https://github.com/${owner}/${repo}/commit/${newCommitData.sha}`,
     filesChanged: changes.length,
   };
+}
+
+/**
+ * Fetches a raw Git blob by SHA and decodes UTF-8 text.
+ * Supports public repositories without a saved GitHub PAT.
+ */
+export async function getBlobContent(
+  owner: string,
+  repo: string,
+  sha: string,
+): Promise<{ sha: string; size: number; content: string }> {
+  const response = await githubRequest(
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(sha)}`,
+    {},
+    { allowAnonymous: true },
+  );
+  const data = (await response.json()) as {
+    sha?: string;
+    size?: number;
+    content?: string;
+    encoding?: string;
+  };
+  const content =
+    data.encoding === 'base64' && typeof data.content === 'string'
+      ? decodeBase64Utf8(data.content)
+      : (data.content ?? '');
+  return {
+    sha: data.sha ?? sha,
+    size: data.size ?? content.length,
+    content,
+  };
+}
+
+/**
+ * Resolves the HEAD commit SHA of a branch.
+ */
+export async function getBranchHeadSha(
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<string> {
+  const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const refRes = await githubRequest(
+    `${baseEndpoint}/git/ref/heads/${encodeBranchPath(branch)}`,
+    {},
+    { allowAnonymous: true },
+  );
+  const refData = (await refRes.json()) as { object?: { sha?: string } };
+  const sha = refData.object?.sha;
+  if (!sha) {
+    throw new GitHubApiError(`Could not resolve HEAD commit for branch "${branch}".`, 404);
+  }
+  return sha;
+}
+
+/**
+ * Creates a new branch ref starting from the HEAD commit of `baseBranch`.
+ */
+export async function createBranchFromRef(
+  owner: string,
+  repo: string,
+  newBranch: string,
+  baseBranch: string,
+): Promise<{ branch: string; baseSha: string }> {
+  const baseSha = await getBranchHeadSha(owner, repo, baseBranch);
+  const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  await githubRequest(`${baseEndpoint}/git/refs`, {
+    method: 'POST',
+    body: JSON.stringify({
+      ref: `refs/heads/${newBranch}`,
+      sha: baseSha,
+    }),
+  });
+  return { branch: newBranch, baseSha };
+}
+
+/**
+ * Opens a pull request from `head` into `base`.
+ */
+export async function createPullRequest(
+  owner: string,
+  repo: string,
+  input: {
+    title: string;
+    body: string;
+    head: string;
+    base: string;
+  },
+): Promise<GitHubPullRequestResult> {
+  const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const response = await githubRequest(`${baseEndpoint}/pulls`, {
+    method: 'POST',
+    body: JSON.stringify({
+      title: input.title,
+      body: input.body,
+      head: input.head,
+      base: input.base,
+    }),
+  });
+  const data = (await response.json()) as {
+    number?: number;
+    html_url?: string;
+    title?: string;
+    head?: { ref?: string };
+    base?: { ref?: string };
+  };
+  if (typeof data.number !== 'number' || !data.html_url) {
+    throw new GitHubApiError('GitHub did not return pull request metadata.', 500);
+  }
+  return {
+    number: data.number,
+    htmlUrl: data.html_url,
+    headRef: data.head?.ref ?? input.head,
+    baseRef: data.base?.ref ?? input.base,
+    title: data.title ?? input.title,
+  };
+}
+
+/**
+ * Squash-merges an open pull request via the GitHub API.
+ */
+export async function squashMergePullRequest(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  commitTitle?: string,
+): Promise<{ merged: boolean; sha: string | null; message: string }> {
+  const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const body: Record<string, unknown> = { merge_method: 'squash' };
+  if (commitTitle?.trim()) {
+    body.commit_title = commitTitle.trim();
+  }
+  const response = await githubRequest(
+    `${baseEndpoint}/pulls/${encodeURIComponent(String(prNumber))}/merge`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    },
+  );
+  const data = (await response.json()) as {
+    merged?: boolean;
+    sha?: string;
+    message?: string;
+  };
+  return {
+    merged: Boolean(data.merged),
+    sha: data.sha ?? null,
+    message: data.message ?? 'Pull request merged.',
+  };
+}
+
+/**
+ * Closes an open pull request without merging.
+ */
+export async function closePullRequest(
+  owner: string,
+  repo: string,
+  prNumber: number,
+): Promise<void> {
+  const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  await githubRequest(
+    `${baseEndpoint}/pulls/${encodeURIComponent(String(prNumber))}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ state: 'closed' }),
+    },
+  );
+}
+
+/**
+ * Fetches a pull request's current state (`open` | `closed`) and merge status.
+ */
+export async function getPullRequestState(
+  owner: string,
+  repo: string,
+  prNumber: number,
+): Promise<{ state: 'open' | 'closed'; merged: boolean; headRef: string; htmlUrl: string; title: string }> {
+  const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const response = await githubRequest(
+    `${baseEndpoint}/pulls/${encodeURIComponent(String(prNumber))}`,
+    {},
+    { allowAnonymous: true },
+  );
+  const data = (await response.json()) as {
+    state?: string;
+    merged?: boolean;
+    head?: { ref?: string };
+    html_url?: string;
+    title?: string;
+  };
+  return {
+    state: data.state === 'open' ? 'open' : 'closed',
+    merged: Boolean(data.merged),
+    headRef: data.head?.ref ?? '',
+    htmlUrl: data.html_url ?? '',
+    title: data.title ?? '',
+  };
+}
+
+/**
+ * Deletes a branch ref from the repository.
+ */
+export async function deleteBranch(
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<void> {
+  const baseEndpoint = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  await githubRequest(
+    `${baseEndpoint}/git/refs/heads/${encodeBranchPath(branch)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function formatRepoContext(ctx: RepoContext): string {

@@ -1,0 +1,18 @@
+{
+  "name": "callisto-runner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Callisto deep-mode GitHub Actions agent runner (pure Node/TS, zero Expo/RN deps).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist/index.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.23.16",
+    "typescript": "~5.9.3"
+  }
+}

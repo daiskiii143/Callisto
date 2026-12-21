@@ -1,5 +1,6 @@
 import React, { useCallback, useRef, useState } from 'react';
 import {
+  Alert,
   Linking,
   Platform,
   StyleSheet,
@@ -19,6 +20,7 @@ import { WebView } from 'react-native-webview';
 import {
   ArrowLeft,
   ExternalLink,
+  GitPullRequest,
   Monitor,
   RotateCw,
   Smartphone,
@@ -26,6 +28,13 @@ import {
 } from 'lucide-react-native';
 
 import { SpringButton, SurfaceCard } from '@/components';
+import {
+  clearActiveBranchByName,
+  closePullRequest,
+  deleteBranch,
+  parseRepoFullName,
+  squashMergePullRequest,
+} from '@/cloud';
 import {
   LivingIndicator,
   haptics,
@@ -70,6 +79,11 @@ export default function PreviewScreen() {
   const [webLoading, setWebLoading] = useState(false);
   const [webError, setWebError] = useState<string | null>(null);
   const [urlError, setUrlError] = useState<string | null>(null);
+  const [prBusy, setPrBusy] = useState<'merge' | 'close' | null>(null);
+  const [prFeedback, setPrFeedback] = useState<{
+    text: string;
+    tone: 'neutral' | 'success' | 'error';
+  } | null>(null);
 
   const frameScale = useSharedValue(1);
   const framePadding = useSharedValue(0);
@@ -163,6 +177,120 @@ export default function PreviewScreen() {
     });
   };
 
+  const clearActivePr = async (targetProject: ProjectRecord) => {
+    clearActiveBranchByName(targetProject.activePrBranch);
+    const updated = await projectsRepo.updateProject(targetProject.id, {
+      activePrNumber: null,
+      activePrUrl: null,
+      activePrBranch: null,
+      activePrTitle: null,
+      activePrSha: null,
+    });
+    if (updated) {
+      setProject(updated);
+    }
+  };
+
+  const performMergePr = async () => {
+    if (!project?.repoFullName || !project.activePrNumber) return;
+    const parsed = parseRepoFullName(project.repoFullName);
+    if (!parsed) return;
+    setPrBusy('merge');
+    setPrFeedback(null);
+    try {
+      await squashMergePullRequest(
+        parsed.owner,
+        parsed.repo,
+        project.activePrNumber,
+        project.activePrTitle ?? undefined,
+      );
+      await clearActivePr(project);
+      setPrFeedback({
+        text: `Merged PR #${project.activePrNumber} into ${project.defaultBranch || 'main'}.`,
+        tone: 'success',
+      });
+      void haptics.success();
+    } catch (error) {
+      setPrFeedback({
+        text: error instanceof Error ? error.message : 'Failed to merge PR.',
+        tone: 'error',
+      });
+      void haptics.warning();
+    } finally {
+      setPrBusy(null);
+    }
+  };
+
+  const performClosePr = async () => {
+    if (!project?.repoFullName || !project.activePrNumber) return;
+    const parsed = parseRepoFullName(project.repoFullName);
+    if (!parsed) return;
+    setPrBusy('close');
+    setPrFeedback(null);
+    try {
+      await closePullRequest(parsed.owner, parsed.repo, project.activePrNumber);
+      if (project.activePrBranch) {
+        await deleteBranch(parsed.owner, parsed.repo, project.activePrBranch).catch(
+          () => {
+            // Branch may already be deleted.
+          },
+        );
+      }
+      await clearActivePr(project);
+      setPrFeedback({
+        text: `Closed PR #${project.activePrNumber} and deleted branch.`,
+        tone: 'neutral',
+      });
+      void haptics.medium();
+    } catch (error) {
+      setPrFeedback({
+        text: error instanceof Error ? error.message : 'Failed to close PR.',
+        tone: 'error',
+      });
+      void haptics.warning();
+    } finally {
+      setPrBusy(null);
+    }
+  };
+
+  const confirmMergePr = () => {
+    if (!project?.activePrNumber) return;
+    void haptics.selection();
+    Alert.alert(
+      `Squash merge PR #${project.activePrNumber}?`,
+      `This merges "${project.activePrTitle ?? project.activePrBranch ?? 'PR'}" into ${project.defaultBranch || 'main'}.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Merge',
+          style: 'default',
+          onPress: () => {
+            void performMergePr();
+          },
+        },
+      ],
+    );
+  };
+
+  const confirmClosePr = () => {
+    if (!project?.activePrNumber) return;
+    void haptics.selection();
+    Alert.alert(
+      `Close PR #${project.activePrNumber}?`,
+      `This closes the pull request and deletes branch "${project.activePrBranch ?? 'callisto/...'}".`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Close & Delete',
+          style: 'destructive',
+          onPress: () => {
+            void performClosePr();
+          },
+        },
+      ],
+    );
+  };
+
   const indicatorState: LivingIndicatorState = webError
     ? 'error'
     : webLoading
@@ -231,6 +359,81 @@ export default function PreviewScreen() {
       </View>
 
       {urlError ? <Text style={styles.urlError}>{urlError}</Text> : null}
+
+      {project?.activePrNumber && project.activePrUrl ? (
+        <SurfaceCard padding={spacing.sm}>
+          <View style={styles.prBanner}>
+            <View style={styles.prTopRow}>
+              <View style={styles.prTitleWrap}>
+                <GitPullRequest
+                  size={15}
+                  strokeWidth={1.75}
+                  color={colors.textPrimary}
+                />
+                <Text style={styles.prTitle} numberOfLines={1}>
+                  {`PR #${project.activePrNumber}: ${project.activePrTitle ?? 'Callisto changes'}`}
+                </Text>
+              </View>
+              <SpringButton
+                variant="ghost"
+                size="sm"
+                accessibilityLabel="Open pull request on GitHub"
+                icon={
+                  <ExternalLink
+                    size={13}
+                    strokeWidth={1.75}
+                    color={colors.textSecondary}
+                  />
+                }
+                onPress={() => {
+                  if (project.activePrUrl) {
+                    void Linking.openURL(project.activePrUrl);
+                  }
+                }}
+                style={styles.iconBtn}
+              />
+            </View>
+            {project.activePrBranch ? (
+              <Text style={styles.prBranch} numberOfLines={1}>
+                {project.activePrBranch}
+                {project.activePrSha ? ` · ${project.activePrSha.slice(0, 7)}` : ''}
+              </Text>
+            ) : null}
+            <View style={styles.prActions}>
+              <SpringButton
+                label="Merge"
+                variant="primary"
+                size="sm"
+                pill
+                loading={prBusy === 'merge'}
+                disabled={prBusy !== null}
+                onPress={confirmMergePr}
+              />
+              <SpringButton
+                label="Close"
+                variant="danger"
+                size="sm"
+                pill
+                loading={prBusy === 'close'}
+                disabled={prBusy !== null}
+                onPress={confirmClosePr}
+              />
+            </View>
+          </View>
+        </SurfaceCard>
+      ) : null}
+
+      {prFeedback ? (
+        <Text
+          style={[
+            styles.prFeedback,
+            prFeedback.tone === 'success' && { color: colors.statusSuccess },
+            prFeedback.tone === 'error' && { color: colors.statusError },
+          ]}
+        >
+          {prFeedback.text}
+        </Text>
+      ) : null}
 
       <View style={styles.toolbar}>
         <View style={styles.modeGroup}>
@@ -497,5 +700,40 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+  },
+  prBanner: {
+    gap: spacing.xs,
+  },
+  prTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.xs,
+  },
+  prTitleWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    minWidth: 0,
+  },
+  prTitle: {
+    ...typography.label,
+    color: colors.textPrimary,
+    flex: 1,
+  },
+  prBranch: {
+    ...typography.codeSmall,
+    color: colors.textMuted,
+  },
+  prActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingTop: spacing.xs,
+  },
+  prFeedback: {
+    ...typography.caption,
+    color: colors.textSecondary,
   },
 });
